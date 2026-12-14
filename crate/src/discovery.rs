@@ -4,7 +4,7 @@
 //! online hosts and physical Android phone agents on the same Wi-Fi/Ethernet subnet in < 300ms.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -3192,29 +3192,37 @@ pub fn is_endpoint_on_local_lan(endpoint: &str, via_relay: bool) -> bool {
         host_only.parse::<std::net::IpAddr>().ok()
     };
 
-    match ip_opt {
-        Some(std::net::IpAddr::V4(v4)) => is_ipv4_on_local_lan(v4),
-        Some(std::net::IpAddr::V6(v6)) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_ipv4_on_local_lan(mapped_v4);
-            }
-            if v6.is_loopback() {
-                return true;
-            }
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            if segs[0] == 0xfd7a && segs[1] == 0x115c {
-                return false;
-            }
-            if is_usable_direct_ipv6(v6) {
-                let prefix = [segs[0], segs[1], segs[2], segs[3]];
-                return cached_local_global_ipv6_prefixes_64().contains(&prefix);
-            }
-            false
+    ip_opt.is_some_and(|ip| match ip.to_canonical() {
+        IpAddr::V4(v4) => is_ipv4_on_local_lan(v4),
+        IpAddr::V6(v6) => is_ipv6_on_local_lan(v6),
+    })
+}
+
+fn is_ipv6_on_local_lan(v6: std::net::Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_unicast_link_local() {
+        return true;
+    }
+    let s = v6.segments();
+    is_usable_direct_ipv6(v6)
+        && !(s[0] == 0xfd7a && s[1] == 0x115c)
+        && cached_local_global_ipv6_prefixes_64().contains(&[s[0], s[1], s[2], s[3]])
+}
+
+/// Check the selected source as well as the destination so a VPN route overlapping a
+/// physical subnet does not inherit its LAN label. Shared UDP sockets can bind to ANY.
+pub(crate) fn is_local_socket_peer(peer: IpAddr, local: Option<IpAddr>) -> bool {
+    if peer.is_loopback() {
+        return true;
+    }
+    match peer {
+        IpAddr::V4(v4) => find_local_physical_lan_bind_v4(v4)
+            .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip))),
+        IpAddr::V6(v6) => {
+            let source_matches = local.is_none_or(|src| {
+                matches!(src, IpAddr::V6(ip) if ip.octets()[..8] == v6.octets()[..8])
+            });
+            is_ipv6_on_local_lan(v6) && (v6.is_unicast_link_local() || source_matches)
         }
-        None => false,
     }
 }
 

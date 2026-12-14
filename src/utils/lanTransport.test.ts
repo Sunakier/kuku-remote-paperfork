@@ -63,6 +63,7 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       host_name: "Office-Mac",
       addr: "udp://192.168.31.18:17582",
       transport_kind: "direct_p2p" as const,
+      direct_network: "lan" as const,
       is_lan: true,
       rtt_ms: 2,
     };
@@ -70,6 +71,7 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       host_name: "Home-PC",
       addr: "udp://114.240.10.20:54321",
       transport_kind: "direct_p2p" as const,
+      direct_network: "wan" as const,
       is_lan: false,
       rtt_ms: 14,
     };
@@ -77,6 +79,7 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       host_name: "Studio-Win",
       addr: "ws://[2408:8220:4a11:2233::88]:17582",
       transport_kind: "direct_p2p" as const,
+      direct_network: "wan" as const,
       is_lan: false,
       rtt_ms: 18,
     };
@@ -108,15 +111,15 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
 
     const lanBadge = resolveStageTransportBadge(mockT, lanHost, true);
     assert.equal(lanBadge.tone, "lan");
-    assert.equal(lanBadge.label, "stage.badgeLanUdp");
+    assert.equal(lanBadge.label, "stage.badgeSameSubnetDirect · UDP");
 
     const p2pUdpBadge = resolveStageTransportBadge(mockT, wanP2pUdpHost, true);
     assert.equal(p2pUdpBadge.tone, "p2p");
-    assert.equal(p2pUdpBadge.label, "stage.badgeP2pUdp");
+    assert.equal(p2pUdpBadge.label, "stage.badgeWanDirect · UDP");
 
     const p2pWsBadge = resolveStageTransportBadge(mockT, wanP2pIpv6Host, false);
     assert.equal(p2pWsBadge.tone, "p2p");
-    assert.equal(p2pWsBadge.label, "stage.badgeP2pDirect");
+    assert.equal(p2pWsBadge.label, "stage.badgeWanDirect");
 
     const relayBadge = resolveStageTransportBadge(mockT, officialRelayHost, false);
     assert.equal(relayBadge.tone, "relay");
@@ -128,7 +131,7 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
 
     assert.equal(
       formatStageConnectionMode(mockT, wanP2pUdpHost, true),
-      "kuku.signalDualChannelP2pUdp"
+      "kuku.signalDualChannelDirectUdp(path=stage.badgeWanDirect)"
     );
     assert.equal(
       formatStageConnectionMode(mockT, selfRelayHost, false),

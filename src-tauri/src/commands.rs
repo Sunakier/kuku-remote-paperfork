@@ -76,9 +76,11 @@ fn build_connected_host_view(
     transport_kind: TransportPathKind,
     policy: EntitlementPolicy,
 ) -> ConnectedHostView {
-    let via_relay = transport_kind != TransportPathKind::DirectP2p || client.via_relay;
-    let is_lan = (!via_relay && client.is_local_lan_session())
-        || kuku_remote::is_endpoint_on_local_lan(&addr, via_relay);
+    let direct_network = if transport_kind == TransportPathKind::DirectP2p {
+        client.direct_network()
+    } else {
+        None
+    };
     let live_rtt = client.live_rtt_ms();
     let rtt_ms = if live_rtt > 0 {
         live_rtt
@@ -97,7 +99,8 @@ fn build_connected_host_view(
         targets: client.cached_targets(),
         host_app_version: client.host_app_version(),
         supports_remote_ota: client.supports_remote_ota(),
-        is_lan,
+        is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
+        direct_network,
     }
 }
 
@@ -257,12 +260,14 @@ fn emit_hosts_transport_updated(
     promoted_from: Option<TransportPathKind>,
 ) {
     use tauri::Emitter as _;
+    let direct_network = client.direct_network();
     let _ = app.emit(
         "remote-hosts-transport-updated",
         serde_json::json!({
             "host_id": client.host_id,
             "transport_kind": client.transport_kind,
-            "is_lan": client.is_local_lan_session(),
+            "is_lan": direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
+            "direct_network": direct_network,
             "addr": client.addr,
             "promoted_from": promoted_from,
         }),
@@ -5026,6 +5031,7 @@ pub struct RemoteSessionLiveMeta {
     pub addr: String,
     #[serde(default)]
     pub is_lan: bool,
+    pub direct_network: Option<kuku_remote::DirectNetwork>,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -5092,6 +5098,7 @@ pub fn poll_remote_live_meta(
     } else {
         "connected"
     };
+    let direct_network = client.direct_network();
     Ok(RemoteSessionLiveMeta {
         cursor_css: cur.shape.as_css_cursor().to_owned(),
         cursor_visible: cur.visible,
@@ -5101,7 +5108,8 @@ pub fn poll_remote_live_meta(
         udp_active: client.is_udp_active(),
         transport_kind: client.transport_kind,
         addr: client.addr.clone(),
-        is_lan: client.is_local_lan_session(),
+        is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
+        direct_network,
         local_nic_hash: compute_local_nic_hash_cached(),
         capture_ms: telem.capture_ms,
         encode_ms: telem.encode_ms,

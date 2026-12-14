@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use cpui::{Color, IconName, Place, Rect, Side, Sizing, Ui};
-use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset};
-use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
+use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset, TransportPathKind};
+use kuku_remote::{DirectNetwork, DiscoveredPeer, SavedHostBookmark};
 
 use crate::remote_session::{
     self, ALL_REMOTE_KEYS, CodecPref, REMOTE_SCREEN_TAG, ScaleMode,
@@ -891,7 +891,17 @@ fn render_hud_bar(
         .items_center()
         .flex_wrap()
         .children_with_response(|ui| {
-            ui.badge(session.transport_label()).success();
+            let transport = match session.transport_kind {
+                TransportPathKind::DirectP2p => match session.client.direct_network() {
+                    Some(DirectNetwork::Lan) => lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
+                    Some(DirectNetwork::RoutedLan) => lang.pick("局域网 P2P · 跨子网", "LAN P2P · Routed"),
+                    Some(DirectNetwork::Wan) => lang.pick("公网 P2P", "WAN P2P"),
+                    Some(DirectNetwork::Other) => lang.pick("跨网 P2P", "Off-LAN P2P"),
+                    None => lang.pick("P2P · 未确认", "P2P · Unknown"),
+                },
+                _ => session.transport_label(),
+            };
+            ui.badge(transport).success();
             ui.text(format!(
                 "{} [{}] · {} ms",
                 session.host_name, session.host_platform, rtt

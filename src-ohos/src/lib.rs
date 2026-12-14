@@ -295,6 +295,7 @@ pub struct ConnectedHostView {
     pub targets: Vec<RemoteTargetSummary>,
     #[serde(default)]
     pub is_lan: bool,
+    pub direct_network: Option<kuku_remote::DirectNetwork>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +319,7 @@ pub struct RemoteSessionLiveMeta {
     pub addr: String,
     #[serde(default)]
     pub is_lan: bool,
+    pub direct_network: Option<kuku_remote::DirectNetwork>,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -796,7 +798,7 @@ fn ohos_upsert_self_hosted_relay_nodes(
 }
 
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
-    let is_lan = cli.is_local_lan_session();
+    let direct_network = cli.direct_network();
     ConnectedHostView {
         host_id: cli.host_id.clone(),
         host_name: cli.current_host_name(),
@@ -807,7 +809,8 @@ fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
         rtt_ms: cli.live_rtt_ms().max(cli.handshake_rtt_ms),
         policy: cli.cached_policy(),
         targets: cli.cached_targets(),
-        is_lan,
+        is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
+        direct_network,
     }
 }
 
@@ -3886,6 +3889,7 @@ impl OhosRemoteRuntime {
                 } else {
                     "connected"
                 };
+                let direct_network = cli.direct_network();
                 let meta = RemoteSessionLiveMeta {
                     cursor_css: cur.shape.as_css_cursor().to_owned(),
                     cursor_visible: cur.visible,
@@ -3898,7 +3902,8 @@ impl OhosRemoteRuntime {
                     udp_active: cli.is_udp_active(),
                     transport_kind: cli.transport_kind,
                     addr: cli.addr.clone(),
-                    is_lan: cli.is_local_lan_session(),
+                    is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
+                    direct_network,
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -6489,7 +6494,8 @@ impl OhosRemoteRuntime {
                             json!({
                                 "host_id": lan_client.host_id,
                                 "transport_kind": lan_client.transport_kind,
-                                "is_lan": lan_client.is_local_lan_session(),
+                                "is_lan": view.is_lan,
+                                "direct_network": view.direct_network,
                                 "addr": lan_client.addr,
                                 "promoted_from": prev_kind,
                             }),
@@ -6667,7 +6673,8 @@ impl OhosRemoteRuntime {
                 json!({
                     "host_id": direct_client.host_id,
                     "transport_kind": direct_client.transport_kind,
-                    "is_lan": direct_client.is_local_lan_session(),
+                    "is_lan": view.is_lan,
+                    "direct_network": view.direct_network,
                     "addr": direct_client.addr,
                     "promoted_from": prev_kind,
                 }),

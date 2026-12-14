@@ -69,7 +69,7 @@ pub(crate) fn atomic_u64_update(
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
-    AuthPendingNotice, ClientPipelineTelemetry, ClipboardBundle, DecodedRemoteFrame,
+    AuthPendingNotice, ClientPipelineTelemetry, ClipboardBundle, DecodedRemoteFrame, DirectNetwork,
     EncodedH264Frame, KRP_HELLO_FLAG_AUTO_RECONNECT, KRP_HELLO_FLAG_USER_INITIATED,
     KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
     RemoteCapturedSnapshot, cancel_pending_auth, current_connect_attempt_id,

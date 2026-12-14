@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -449,12 +450,18 @@ impl KrpProbeStage {
     }
 }
 
+struct ConnectedPeer {
+    addr: Option<SocketAddr>,
+    local_ip: Option<IpAddr>,
+    via_proxy: bool,
+}
+
 pub(crate) struct PendingKrpHandshake {
     attempt_id: String,
     endpoint: String,
     via_relay: bool,
     is_lan_endpoint: bool,
-    connected_peer_addr: Option<std::net::SocketAddr>,
+    peer: ConnectedPeer,
     transport_kind: TransportPathKind,
     shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
     relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
@@ -659,7 +666,7 @@ impl PendingKrpHandshake {
             &self.endpoint,
             self.via_relay,
             self.is_lan_endpoint,
-            self.connected_peer_addr,
+            self.peer,
             self.transport_kind,
             self.shared_udp_transport,
             self.relay_caps,
@@ -2184,8 +2191,28 @@ impl UdpStallSubTrack {
     }
 }
 
+/// Network scope of the connected peer, independent of TCP/UDP acceleration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectNetwork {
+    /// Local peer or a match on the physical interface's subnet.
+    Lan,
+    /// Directly reachable private network without a physical subnet match.
+    RoutedLan,
+    Wan,
+    /// Non-public peer with no evidence of a LAN or recognized overlay.
+    Other,
+}
+
+impl DirectNetwork {
+    pub fn is_lan(self) -> bool {
+        matches!(self, Self::Lan | Self::RoutedLan)
+    }
+}
+
 pub struct KrpRemoteClient {
     pub addr: String,
+    peer: ConnectedPeer,
     pub via_relay: bool,
     pub is_lan_endpoint: bool,
     pub e2ee_active: bool,
@@ -2760,10 +2787,18 @@ impl KrpRemoteClient {
         let attempt_id = current_connect_attempt_id().unwrap_or_else(|| {
             format!("att_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
         });
-        let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
-            .await
-            .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
-        let connected_peer_addr = ws_stream_peer_addr(&stream);
+        let ((stream, leftover, relay_caps), via_proxy) =
+            crate::ws::client_ws_connect_with_route(endpoint, "/krp", false)
+                .await
+                .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
+        let peer = ConnectedPeer {
+            addr: ws_stream_peer_addr(&stream),
+            local_ip: stream
+                .local_addr()
+                .map(|sa| sa.ip().to_canonical())
+                .filter(|ip| !ip.is_unspecified()),
+            via_proxy,
+        };
         let shared_udp_transport = stream.shared_client_udp();
         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -2782,7 +2817,7 @@ impl KrpRemoteClient {
             .next()
             .unwrap_or("");
         let is_physical_lan_endpoint = !via_relay && {
-            let resolved_ip = connected_peer_addr.map(|sa| sa.ip()).or_else(|| {
+            let resolved_ip = peer.addr.map(|sa| sa.ip()).or_else(|| {
                 host_str
                     .parse::<std::net::SocketAddr>()
                     .map(|sa| sa.ip())
@@ -3101,7 +3136,7 @@ impl KrpRemoteClient {
                     endpoint: endpoint.to_owned(),
                     via_relay,
                     is_lan_endpoint,
-                    connected_peer_addr,
+                    peer,
                     transport_kind,
                     shared_udp_transport,
                     relay_caps,
@@ -3152,7 +3187,7 @@ impl KrpRemoteClient {
                     endpoint,
                     via_relay,
                     is_lan_endpoint,
-                    connected_peer_addr,
+                    peer,
                     transport_kind,
                     shared_udp_transport,
                     relay_caps,
@@ -3178,7 +3213,7 @@ impl KrpRemoteClient {
         endpoint: &str,
         via_relay: bool,
         is_lan_endpoint: bool,
-        connected_peer_addr: Option<std::net::SocketAddr>,
+        peer: ConnectedPeer,
         transport_kind: TransportPathKind,
         shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
         relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
@@ -3422,7 +3457,7 @@ impl KrpRemoteClient {
                             rebind_tx,
                             relay_meter: relay_ctrl_meter.clone(),
                         }));
-                    } else if let Some(peer_sock) = connected_peer_addr
+                    } else if let Some(peer_sock) = peer.addr
                         .filter(|_| !via_relay)
                         .map(|sa| std::net::SocketAddr::new(sa.ip(), uport))
                         .or_else(|| crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport))
@@ -3478,6 +3513,7 @@ impl KrpRemoteClient {
         let (control_events_tx, _) = tokio::sync::broadcast::channel(32);
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
+            peer,
             via_relay,
             is_lan_endpoint,
             e2ee_active: e2ee_tid.is_some(),
@@ -4696,6 +4732,28 @@ impl KrpRemoteClient {
         !self.via_relay
             && (self.is_lan_endpoint
                 || crate::discovery::is_endpoint_on_local_lan(&self.addr, false))
+    }
+
+    /// Recheck the socket peer against current interfaces for the controller HUD.
+    /// With HTTP CONNECT the socket terminates at the proxy, so its IP cannot
+    /// establish the remote host's network.
+    pub fn direct_network(&self) -> Option<DirectNetwork> {
+        if self.via_relay || self.transport_kind != TransportPathKind::DirectP2p || self.peer.via_proxy
+        {
+            return None;
+        }
+        let ip = self.peer.addr?.ip().to_canonical();
+        if crate::discovery::is_local_socket_peer(ip, self.peer.local_ip) {
+            return Some(DirectNetwork::Lan);
+        }
+        Some(match ip {
+            IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4) => DirectNetwork::Wan,
+            IpAddr::V6(v6) if crate::discovery::is_global_unicast_ipv6(v6) => DirectNetwork::Wan,
+            // Only an established direct session can reach this branch. Reuse the
+            // private/overlay address checks without changing the host access policy.
+            _ if crate::is_lan_only_allowed_ip(ip) => DirectNetwork::RoutedLan,
+            _ => DirectNetwork::Other,
+        })
     }
 
     /// Returns `true` when this session runs over local physical LAN (excluding Official/Self-Hosted

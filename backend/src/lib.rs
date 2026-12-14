@@ -195,6 +195,7 @@ pub struct ConnectedHostView {
     pub supports_remote_ota: bool,
     #[serde(default)]
     pub is_lan: bool,
+    pub direct_network: Option<kuku_remote::DirectNetwork>,
 }
 
 #[derive(Clone)]

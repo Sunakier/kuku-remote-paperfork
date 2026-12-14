@@ -25,6 +25,7 @@ import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
   resolveStageTransportBadge,
@@ -2910,7 +2911,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTransport")}</span>
                 <strong style={{ color: "var(--foreground)" }}>
-                  {isHostOnLan(activeHost)
+                  {activeHost.transport_kind === "direct_p2p" && activeHost.direct_network !== undefined
+                    ? formatStageConnectionMode(t, activeHost, udpFastActive)
+                    : isHostOnLan(activeHost)
                     ? udpFastActive
                       ? t("kuku.netLanUdp")
                       : t("kuku.netLanDirect")

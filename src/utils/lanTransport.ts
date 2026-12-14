@@ -113,8 +113,8 @@ export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
 }
 
 /**
- * Checks whether a connected host session is running directly on the local LAN. When native Rust
- * provides `host.is_lan` (`true` or `false`), that physical-NIC / same-`/64` subnet verdict is
+ * Checks whether a direct session is on the same subnet or a routed LAN. The native
+ * `host.is_lan` verdict (true for both LAN types, false for other connections) is
  * authoritative; `isLanEndpointAddr(host.addr)` is only used as a fallback when `host.is_lan == null`.
  */
 export function isHostOnLan(
@@ -289,13 +289,39 @@ export function resolveIncomingControllerTransport(
   };
 }
 
+// Native clients report the socket's network scope. Web and older clients
+// omit the field and keep their existing address-based display.
+function directNetworkLabel(
+  t: TranslateFn,
+  host: Pick<ConnectedHostView, "transport_kind" | "direct_network">
+): string | undefined {
+  if (host.transport_kind !== "direct_p2p") return;
+  switch (host.direct_network) {
+    case "lan": return t("stage.badgeSameSubnetDirect");
+    case "routed_lan": return t("stage.badgeRoutedLanDirect");
+    case "wan": return t("stage.badgeWanDirect");
+    case "other": return t("stage.badgeOffLanDirect");
+    case null: return t("stage.badgeUnknownDirect");
+  }
+}
+
 export function resolveStageTransportBadge(
   t: TranslateFn,
-  host: Pick<ConnectedHostView, "addr" | "host_name" | "transport_kind" | "is_lan">,
+  host: Pick<ConnectedHostView, "addr" | "host_name" | "transport_kind" | "is_lan" | "direct_network">,
   udpFastActive: boolean
 ): { label: string; tooltip: string; tone: "lan" | "p2p" | "udp" | "relay" } {
   const cleanAddr = formatCleanPeerAddr(host.addr) || host.addr || host.host_name;
   const tier = resolveHostTransportTier(host);
+  const path = directNetworkLabel(t, host);
+  if (path) {
+    return {
+      label: udpFastActive ? `${path} · UDP` : path,
+      tooltip: udpFastActive
+        ? t("stage.transportTooltipDirectUdp", { path, addr: cleanAddr })
+        : t("stage.transportTooltipDirect", { path, addr: cleanAddr }),
+      tone: tier,
+    };
+  }
 
   if (tier === "lan") {
     return {
@@ -344,9 +370,11 @@ export function resolveStageTransportBadge(
 
 export function formatStageConnectionMode(
   t: TranslateFn,
-  host: Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan">,
+  host: Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">,
   udpFastActive: boolean
 ): string {
+  const path = directNetworkLabel(t, host);
+  if (path) return udpFastActive ? t("kuku.signalDualChannelDirectUdp", { path }) : path;
   const tier = resolveHostTransportTier(host);
   if (tier === "lan") {
     return udpFastActive ? t("kuku.signalDualChannelLanUdp") : t("stage.transportLanDirect");

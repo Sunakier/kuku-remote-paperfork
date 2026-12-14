@@ -188,6 +188,15 @@ impl WsStream {
             WsStream::Metered { inner, .. } => inner.peer_addr(),
         }
     }
+
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            WsStream::Plain(tcp) => tcp.local_addr().ok(),
+            WsStream::Tls(tls) => tls.get_ref().0.local_addr().ok(),
+            WsStream::Udp(udp) => udp.shared_client_udp()?.socket.local_addr().ok(),
+            WsStream::Metered { inner, .. } => inner.local_addr(),
+        }
+    }
 }
 
 impl AsyncRead for WsStream {
@@ -1373,17 +1382,17 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
     Ok((stream, leftover))
 }
 
+type WsUpgrade = (WsStream, Vec<u8>, Option<kuku_proto::RelayTransportCapabilities>);
+
 /// Performs a WebSocket client upgrade and returns optional `X-KuKu-Relay-Caps` capabilities
 /// advertised by v0.1.9+ Official & Self-Hosted relays in 0 extra RTT!
 pub async fn client_ws_connect_with_caps(
     addr_or_ws_url: &str,
     default_path: &str,
-) -> io::Result<(
-    WsStream,
-    Vec<u8>,
-    Option<kuku_proto::RelayTransportCapabilities>,
-)> {
-    client_ws_connect_with_caps_inner(addr_or_ws_url, default_path, false).await
+) -> io::Result<WsUpgrade> {
+    client_ws_connect_with_route(addr_or_ws_url, default_path, false)
+        .await
+        .map(|(upgrade, _)| upgrade)
 }
 
 /// Connects to an Official / Community public WAN relay WebSocket endpoint while strictly blocking
@@ -1391,12 +1400,10 @@ pub async fn client_ws_connect_with_caps(
 pub async fn client_ws_connect_public_wan_relay(
     addr_or_ws_url: &str,
     default_path: &str,
-) -> io::Result<(
-    WsStream,
-    Vec<u8>,
-    Option<kuku_proto::RelayTransportCapabilities>,
-)> {
-    client_ws_connect_with_caps_inner(addr_or_ws_url, default_path, true).await
+) -> io::Result<WsUpgrade> {
+    client_ws_connect_with_route(addr_or_ws_url, default_path, true)
+        .await
+        .map(|(upgrade, _)| upgrade)
 }
 
 fn split_host_and_port(tcp_addr: &str) -> Option<(String, u16)> {
@@ -1580,15 +1587,12 @@ pub async fn connect_via_http_proxy(
     Ok(stream)
 }
 
-async fn client_ws_connect_with_caps_inner(
+/// Returns the upgrade and whether the winning connection used HTTP CONNECT.
+pub(crate) async fn client_ws_connect_with_route(
     addr_or_ws_url: &str,
     default_path: &str,
     force_public_wan_relay: bool,
-) -> io::Result<(
-    WsStream,
-    Vec<u8>,
-    Option<kuku_proto::RelayTransportCapabilities>,
-)> {
+) -> io::Result<(WsUpgrade, bool)> {
     // Heap-box WebSocket + rustls handshake state machine so callers (including Android's 1 MiB
     // JVM WebView IPC thread) hold a tiny pointer rather than an unboxed TLS state machine.
     Box::pin(async move {
@@ -1599,7 +1603,7 @@ async fn client_ws_connect_with_caps_inner(
         let reject_non_global_dns =
             force_public_wan_relay || is_marked_public_wan_relay_target(trimmed_target);
 
-        let stream = if use_udp {
+        let (stream, via_proxy) = if use_udp {
             let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1611,7 +1615,7 @@ async fn client_ws_connect_with_caps_inner(
                 Duration::from_millis(2200),
             )
             .await?;
-            WsStream::Udp(udp_s)
+            (WsStream::Udp(udp_s), false)
         } else {
             let is_control_plane =
                 !force_public_wan_relay && crate::system_proxy::is_control_plane_ws_path(&path);
@@ -1658,7 +1662,7 @@ async fn client_ws_connect_with_caps_inner(
                     is_control_plane,
                     "WAN WebSocket connected via custom HTTP proxy CONNECT"
                 );
-                proxied
+                (proxied, true)
             } else {
                 let direct_result: io::Result<WsStream> = async {
                     let tcp = fast_tcp_connect_opts(
@@ -1676,7 +1680,7 @@ async fn client_ws_connect_with_caps_inner(
                 .await;
 
                 match direct_result {
-                    Ok(s) => s,
+                    Ok(s) => (s, false),
                     Err(direct_err) => {
                         // Never bypass DNS-rebinding security rejections via HTTP proxy fallback.
                         if direct_err.kind() == io::ErrorKind::PermissionDenied {
@@ -1719,7 +1723,7 @@ async fn client_ws_connect_with_caps_inner(
                                             is_control_plane,
                                             "WAN WebSocket connected via system HTTP proxy CONNECT fallback"
                                         );
-                                        proxied
+                                        (proxied, true)
                                     }
                                     Err(proxy_err) => {
                                         tracing::warn!(
@@ -1850,7 +1854,7 @@ async fn client_ws_connect_with_caps_inner(
         } else {
             raw
         };
-        Ok((stream, leftover, relay_caps))
+        Ok(((stream, leftover, relay_caps), via_proxy))
     })
     .await
 }

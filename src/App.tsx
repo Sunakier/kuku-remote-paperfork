@@ -10960,6 +10960,8 @@ export default function App() {
 
   const activeHostTransport = activeHost?.transport_kind ?? null;
   const activeHostAddr = activeHost?.addr ?? "";
+  const activeHostLan = activeHost?.is_lan;
+  const activeDirectNetwork = activeHost?.direct_network;
   const liveTransportKindRef = useRef<string | null>(activeHostTransport);
   useEffect(() => {
     liveTransportKindRef.current = activeHostTransport;
@@ -11549,7 +11551,8 @@ export default function App() {
             targetsChanged ||
             (meta.transport_kind && meta.transport_kind !== activeHostTransport) ||
             (meta.addr && activeHostAddr && meta.addr !== activeHostAddr) ||
-            (typeof meta.is_lan === "boolean" && meta.is_lan !== activeHost?.is_lan)
+            (typeof meta.is_lan === "boolean" && meta.is_lan !== activeHostLan) ||
+            (meta.direct_network !== undefined && meta.direct_network !== activeDirectNetwork)
           ) {
             void refreshHosts();
           }
@@ -11663,6 +11666,8 @@ export default function App() {
     activeHostConnected,
     activeHostTransport,
     activeHostAddr,
+    activeHostLan,
+    activeDirectNetwork,
     autoClipboard,
     refreshHosts,
     showToast,

@@ -94,6 +94,7 @@ export interface RemoteSessionLiveMeta {
   transport_kind?: TransportPathKind;
   addr?: string;
   is_lan?: boolean;
+  direct_network?: DirectNetwork | null;
   local_nic_hash?: number;
   capture_ms?: number;
   encode_ms?: number;
@@ -134,6 +135,8 @@ export interface EntitlementPolicy {
 }
 
 export type TransportPathKind = "direct_p2p" | "official_relay" | "self_hosted_relay";
+
+export type DirectNetwork = "lan" | "routed_lan" | "wan" | "other";
 
 export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
 
@@ -653,6 +656,7 @@ export interface ConnectedHostView {
   host_app_version?: string | null;
   supports_remote_ota?: boolean;
   is_lan?: boolean;
+  direct_network?: DirectNetwork | null;
 }
 
 export interface DiscoveredPeer {
