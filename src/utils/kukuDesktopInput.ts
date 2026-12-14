@@ -1,15 +1,4 @@
-/**
- * KuKu-Remote Desktop Ergonomics Engine:
- * - Direct Touch mode (mobile default): tap/drag directly at finger position (zoom/pan aware),
- *   1:1 finger-locked viewport pan when zoomed or soft-keyboard occluded, long-press right-click,
- *   and 2-finger pinch-to-zoom & pan.
- * - Trackpad mode: full-screen relative virtual cursor with natural acceleration curve,
- *   1-finger tap (left click), double-tap (double click), double-tap-and-drag or Left-Button hold+drag,
- *   1-finger long-press or 2-finger tap (right click), 2-finger slide (smooth wheel scroll),
- *   focal-point 2-finger pinch (1.0x–8.0x full-bleed viewport zoom), and container-aware edge auto-pan.
- * - Desktop Native Mouse mode: zero-lag rAF-coalesced hover, instant click/drag, side buttons,
- *   and Pointer Lock relative mouse for 3D/FPS games.
- */
+/** Geometry shared by direct touch, the mobile pointer and external mice. */
 
 export type DesktopTouchMode = "trackpad" | "touch";
 
@@ -522,131 +511,83 @@ export function clientToRemoteNorm(
   };
 }
 
-/**
- * Computes isotropic (1:1 equal physical speed in X and Y) KuKu-Remote trackpad acceleration:
- * - Moving 1mm horizontally and 1mm vertically moves the exact same distance in remote pixels
- *   and on-screen visual distance, eliminating vertical drag/sluggishness on portrait phones.
- * - Micro finger movements stay 1:1 for razor-sharp clicks; brisk flicks accelerate smoothly.
- */
+/** Input and the unzoomed video rectangle use the same local CSS coordinate system. */
 export function computeTrackpadDelta(
-  dxPx: number,
-  dyPx: number,
-  stageWidth: number,
-  stageHeight: number,
-  zoom: number,
-  sensitivity = 1.28,
-  rotated90: boolean | 0 | 90 | -90 = false,
-  remoteAspect = 16 / 9
+  dx: number, dy: number, width: number, height: number, zoom: number, sensitivity = 1
 ): { dnx: number; dny: number } {
-  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
-  const lx = rotDeg === 90 ? dyPx : rotDeg === -90 ? -dyPx : dxPx;
-  const ly = rotDeg === 90 ? -dxPx : rotDeg === -90 ? dxPx : dyPx;
-  const speed = Math.hypot(lx, ly);
-  const accel = 0.96 + Math.min(2.55, speed * 0.092);
-  const effScale = (sensitivity * accel) / Math.max(1, zoom * 0.85);
-  const viewW = Math.max(240, rotDeg !== 0 ? stageHeight : stageWidth);
-  const viewH = Math.max(240, rotDeg !== 0 ? stageWidth : stageHeight);
-  const baseSpan = Math.min(viewW, viewH);
-  const aspect = Math.min(3.5, Math.max(0.4, remoteAspect || 16 / 9));
-  const sqrtAspect = Math.sqrt(aspect);
+  const scale = (Number.isFinite(sensitivity) ? sensitivity : 1) / Math.max(1, zoom);
+  return { dnx: dx * scale / Math.max(1, width), dny: dy * scale / Math.max(1, height) };
+}
+
+interface PointerBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  centerX: number;
+  centerY: number;
+  previousX: number;
+  previousY: number;
+}
+
+/** Settle a manual pan/pinch without undoing legitimate edge or keyboard clearance. */
+export function settleTouchViewport(
+  vp: ViewportTransform, width: number, height: number,
+  wrapWidth: number, wrapHeight: number, centerX: number, centerY: number,
+  insets: { left: number; top: number; right: number; bottom: number }
+): ViewportTransform {
+  if (vp.zoom <= 1.005) return DEFAULT_VIEWPORT;
+  function axis(current: number, size: number, center: number, low: number, high: number) {
+    const span = size * vp.zoom;
+    if (span <= 0 || low >= high) return current;
+    const a = (high - center) / span - 0.5;
+    const b = (low - center) / span + 0.5;
+    // A letterboxed axis may move inside its spare space, but never past it.
+    return Math.max(Math.min(a, b), Math.min(Math.max(a, b), current));
+  }
   return {
-    dnx: (lx * effScale) / (baseSpan * sqrtAspect),
-    dny: (ly * effScale * sqrtAspect) / baseSpan,
+    zoom: vp.zoom,
+    panX: axis(vp.panX, width, centerX, insets.left, wrapWidth - insets.right),
+    panY: axis(vp.panY, height, centerY, insets.top, wrapHeight - insets.bottom),
   };
 }
 
-/**
- * Auto-pans a zoomed or keyboard-occluded viewport smoothly whenever the virtual trackpad cursor
- * nears the visible edges of the viewport container — accounting for full-bleed portrait expansion
- * and bottom/right soft-keyboard occlusion even at `zoom === 1`.
- */
+// Keep the hotspot on glass. Once the actual content boundary is visible, allow
+// the pointer into the last 8px. No timer: a stationary finger never moves the view.
+function followAxis(
+  pos: number, previous: number, pan: number, size: number, center: number,
+  low: number, high: number
+): number {
+  if (size <= 0 || high <= low) return pan;
+  const start = center + (pan - 0.5) * size;
+  const end = start + size;
+  const current = start + pos * size;
+  const old = start + previous * size;
+  const inset = Math.min(8, (high - low) / 2);
+  // An IME opening over the old hotspot must reveal it inside the new edge.
+  const left = start < low - 0.5 && (old < low || old >= low + inset) ? low + inset : low;
+  const right = end > high + 0.5 && (old > high || old <= high - inset) ? high - inset : high;
+  if (current < left && start < low) return pan + Math.min(low - start, left - current) / size;
+  if (current > right && end > high) return pan - Math.min(end - high, current - right) / size;
+  return pan;
+}
+
 export function autoPanForCursor(
-  cursorNx: number,
-  cursorNy: number,
-  vp: ViewportTransform,
-  boxWidth = 0,
-  boxHeight = 0,
-  wrapWidth = 0,
-  wrapHeight = 0,
-  bottomObstaclePx = 0,
-  rightObstaclePx = 0
+  cursorNx: number, cursorNy: number, vp: ViewportTransform,
+  boxWidth: number, boxHeight: number, wrapWidth: number, wrapHeight: number,
+  bottomObstaclePx = 0, rightObstaclePx = 0, bounds?: PointerBounds
 ): ViewportTransform {
-  const safeBottomObs =
-    Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
-  const safeRightObs =
-    Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
-  if (
-    vp.zoom <= 1.005 &&
-    Math.abs(vp.panX) < 0.008 &&
-    Math.abs(vp.panY) < 0.008 &&
-    safeBottomObs <= 0 &&
-    safeRightObs <= 0
-  ) {
-    return vp;
-  }
-  const effWrapW = wrapWidth > 0 ? wrapWidth : boxWidth;
-  const effWrapH = wrapHeight > 0 ? wrapHeight : boxHeight;
-  const visibleWrapW = effWrapW > 0 ? Math.max(48, effWrapW - safeRightObs) : 0;
-  const visibleWrapH = effWrapH > 0 ? Math.max(48, effWrapH - safeBottomObs) : 0;
-
-  // Unclamped visible half-span of the unobstructed `wrap` window in normalized [0..1] remote desktop coordinates.
-  // Never clamp to 0.5 before checking bounds: in portrait mode (`wrapHeight > boxHeight * zoom`),
-  // clamping to 0.5 previously disabled ALL vertical follow even when `panY` or keyboard/HUD offsets
-  // placed top/bottom edges of the canvas outside the visible viewport!
-  const rawHalfVisX =
-    boxWidth > 0 && visibleWrapW > 0
-      ? visibleWrapW / (2 * boxWidth * vp.zoom)
-      : 0.5 / vp.zoom;
-  const rawHalfVisY =
-    boxHeight > 0 && visibleWrapH > 0
-      ? visibleWrapH / (2 * boxHeight * vp.zoom)
-      : 0.5 / vp.zoom;
-
-  const safeHalfX = Math.max(0.035, rawHalfVisX * 0.84);
-  const safeHalfY = Math.max(0.035, rawHalfVisY * 0.80);
-
-  const obstacleShiftX =
-    boxWidth > 0 && effWrapW > 0 && safeRightObs > 0
-      ? (effWrapW - visibleWrapW) / (2 * boxWidth * vp.zoom)
-      : 0;
-  const obstacleShiftY =
-    boxHeight > 0 && effWrapH > 0 && safeBottomObs > 0
-      ? (effWrapH - visibleWrapH) / (2 * boxHeight * vp.zoom)
-      : 0;
-
-  const viewCenterX = 0.5 - vp.panX - obstacleShiftX;
-  const viewCenterY = 0.5 - vp.panY - obstacleShiftY;
-  let nextCenterX = viewCenterX;
-  let nextCenterY = viewCenterY;
-
-  if (safeHalfX < 0.5 || Math.abs(vp.panX) > 0.005 || safeRightObs > 0) {
-    const minX = viewCenterX - safeHalfX;
-    const maxX = viewCenterX + safeHalfX;
-    if (cursorNx < minX) nextCenterX -= minX - cursorNx;
-    else if (cursorNx > maxX) nextCenterX += cursorNx - maxX;
-  }
-
-  if (safeHalfY < 0.5 || Math.abs(vp.panY) > 0.005 || safeBottomObs > 0) {
-    const minY = viewCenterY - safeHalfY;
-    const maxY = viewCenterY + safeHalfY;
-    if (cursorNy < minY) nextCenterY -= minY - cursorNy;
-    else if (cursorNy > maxY) nextCenterY += cursorNy - maxY;
-  }
-
-  if (nextCenterX === viewCenterX && nextCenterY === viewCenterY) return vp;
-  return clampViewport(
-    {
-      zoom: vp.zoom,
-      panX: vp.panX - (nextCenterX - viewCenterX),
-      panY: vp.panY - (nextCenterY - viewCenterY),
-    },
-    boxWidth,
-    boxHeight,
-    wrapWidth,
-    wrapHeight,
-    safeBottomObs,
-    safeRightObs
+  const panX = followAxis(
+    cursorNx, bounds?.previousX ?? 0.5, vp.panX, boxWidth * vp.zoom,
+    bounds?.centerX ?? wrapWidth / 2, bounds?.left ?? 0,
+    Math.min(bounds?.right ?? wrapWidth, wrapWidth - rightObstaclePx)
   );
+  const panY = followAxis(
+    cursorNy, bounds?.previousY ?? 0.5, vp.panY, boxHeight * vp.zoom,
+    bounds?.centerY ?? wrapHeight / 2, bounds?.top ?? 0,
+    Math.min(bounds?.bottom ?? wrapHeight, wrapHeight - bottomObstaclePx)
+  );
+  return panX === vp.panX && panY === vp.panY ? vp : { zoom: vp.zoom, panX, panY };
 }
 
 /**

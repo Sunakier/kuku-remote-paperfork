@@ -492,6 +492,12 @@ object KukuWindowInsetsBridge {
         }
 
         @JavascriptInterface
+        fun touchSlopPx(): Int = KukuHardwareInputBridge.touchSlopPx
+
+        @JavascriptInterface
+        fun controlLongPressMs(): Int = android.view.ViewConfiguration.getLongPressTimeout()
+
+        @JavascriptInterface
         fun setRemoteStageCaptureActive(active: Boolean) {
             KukuHardwareInputBridge.setStageCaptureRequested(active)
         }

@@ -1,12 +1,12 @@
-import { clientToRemoteNorm, type ViewportTransform } from "./kukuDesktopInput.ts";
+import { clientToRemoteNorm, MAX_MOBILE_VIEWPORT_ZOOM, type ViewportTransform } from "./kukuDesktopInput.ts";
 
 /**
  * Pure, zero-dependency geometry, physics & persistence engine for KuKu Remote's
  * Mobile Direct-Touch Virtual Mouse (Silent FAB -> Ergonomic Split-Wing Mouse -> 4-Way Wheel Cross).
  */
 
-export const SILENT_FAB_SIZE_PX = 42;
-export const MOUSE_BODY_WIDTH_PX = 104;
+export const SILENT_FAB_SIZE_PX = 48;
+export const MOUSE_BODY_WIDTH_PX = 160;
 export const MOUSE_BODY_HEIGHT_PX = 120;
 /** Pointer hotspot tip sits 26px to the left of `bodyLeft`. */
 export const CURSOR_TIP_OFFSET_X_PX = -26;
@@ -15,7 +15,6 @@ export const CURSOR_TIP_OFFSET_Y_PX = -2;
 export const CROSS_PAD_SIZE_PX = 132;
 export const CROSS_PUCK_MAX_RADIUS_PX = 36;
 export const CROSS_DEADZONE_PX = 5;
-export const CROSS_AXIS_SNAP_DEG = 22;
 
 export const TOUCH_VMOUSE_ENABLED_KEY = "kuku.remote.touchVirtualMouseEnabled.v1";
 export const TOUCH_VMOUSE_LAYOUT_KEY = "kuku.remote.touchVirtualMouseLayout.v1";
@@ -64,7 +63,7 @@ export interface VirtualMouseContainerBounds {
   stageOffsetTop?: number;
 }
 
-export type WheelCrossDirection = "up" | "down" | "left" | "right" | "diagonal" | null;
+export type WheelCrossDirection = "up" | "down" | "left" | "right" | null;
 
 export interface WheelCrossVector {
   puckX: number;
@@ -275,9 +274,8 @@ export function computeExpandedClampRange(bounds: VirtualMouseContainerBounds): 
   const stageOffL = Math.max(0, bounds.stageOffsetLeft ?? 0);
   const stageOffT = Math.max(0, bounds.stageOffsetTop ?? 0);
 
-  // Allow the mouse body to overhang gracefully past the right/bottom visual edges so the
-  // (-26, -2) top-left cursor tip can reach all 4 edges [0..1] at zoom=1 without hitting a
-  // mid-screen overhang wall or forcing stage pan into black void.
+  // Clamp the logical origin by its tip. The visible controls stop sooner, so
+  // the tip can reach the last pixel without pushing the video off screen.
   const minLeft = Math.max(safeL, stageOffL) + Math.abs(CURSOR_TIP_OFFSET_X_PX);
   const maxLeft = Math.max(
     minLeft,
@@ -306,6 +304,17 @@ export function clampExpandedMousePos(
       maxTop,
       Math.max(minTop, Number.isFinite(bodyTopPx) ? bodyTopPx : minTop)
     ),
+  };
+}
+
+/** Keep all six controls reachable even when the pointer reaches the last pixel. */
+export function clampMousePanelPos(leftPx: number, topPx: number, bounds: VirtualMouseContainerBounds) {
+  const { minLeft, minTop } = computeExpandedClampRange(bounds);
+  const right = bounds.wrapWidth - bounds.safeRight - bounds.rightRailWidth - 6;
+  const bottom = bounds.wrapHeight - bounds.safeBottom - bounds.bottomBarHeight - 6;
+  return {
+    leftPx: Math.max(minLeft, Math.min(leftPx, right - MOUSE_BODY_WIDTH_PX)),
+    topPx: Math.max(minTop, Math.min(topPx, bottom - MOUSE_BODY_HEIGHT_PX)),
   };
 }
 
@@ -372,8 +381,7 @@ function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
 }
 
 /**
- * 1:1 exact linear translation for the center `=` toggle/move handle (Fig. 4),
- * compensating for CSS ±90-degree software landscape rotation.
+ * Rotate client deltas into the local stage axes for mouse controls and the collapsed button.
  */
 export function computeToggleMoveDelta(
   rawDxPx: number,
@@ -389,27 +397,14 @@ export function computeToggleMoveDelta(
   };
 }
 
-/**
- * Strictly linear finger-locked virtual mouse translation (`delta * clamp(pointerSpeed, 0.4, 3.0)`),
- * compensating for CSS ±90-degree software landscape rotation with zero frame-rate-dependent curves.
- */
+/** All parts of the floating mouse share one linear movement scale. */
 export function computePalmQuickDragDelta(
-  rawDxPx: number,
-  rawDyPx: number,
-  pointerSpeed: number,
+  rawDxPx: number, rawDyPx: number, pointerSpeed: number,
   cssRotated90: boolean | 0 | 90 | -90
 ): { dx: number; dy: number } {
-  const rotDeg = toRotDeg(cssRotated90);
-  const lx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
-  const ly = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
-  const baseSpeed = Math.min(
-    3.0,
-    Math.max(0.4, Number.isFinite(pointerSpeed) ? pointerSpeed : 1.0)
-  );
-  return {
-    dx: normalizeZero(lx * baseSpeed),
-    dy: normalizeZero(ly * baseSpeed),
-  };
+  const { dx, dy } = computeToggleMoveDelta(rawDxPx, rawDyPx, cssRotated90);
+  const gain = Number.isFinite(pointerSpeed) ? Math.min(3, Math.max(0.4, pointerSpeed)) : 1;
+  return { dx: dx * gain, dy: dy * gain };
 }
 
 /**
@@ -514,12 +509,22 @@ function resolveLocalStageBox(
   };
 }
 
-/**
- * Elastic Edge Over-Pan:
- * Dynamically grants right/bottom (and safe-area left/top) viewport pan allowance so the remote
- * desktop's full `[0..1] x [0..1]` corners pan smoothly underneath the virtual mouse's top-left
- * cursor tip without the `104x120` mouse body ever leaving the physical touchable glass.
- */
+/** Keep the projected tip on video even when the phone has wide letterboxing. */
+export function clampMouseToVideo(params: VirtualMouseEdgePanParams) {
+  const { bounds, viewport: vp, wrapRect, stageRect, cssRotated90 } = params;
+  const box = resolveLocalStageBox(bounds, wrapRect, stageRect, cssRotated90);
+  const axis = (v: number, offset: number, size: number, pan: number, tip: number) => {
+    const low = offset + (0.5 + (pan - 0.5) * vp.zoom) * size - tip;
+    return Math.min(low + size * vp.zoom, Math.max(low, v));
+  };
+  return clampExpandedMousePos(
+    axis(params.bodyLeftPx, box.stageLeft, box.stageWidth, vp.panX, CURSOR_TIP_OFFSET_X_PX),
+    axis(params.bodyTopPx, box.stageTop, box.stageHeight, vp.panY, CURSOR_TIP_OFFSET_Y_PX),
+    bounds
+  );
+}
+
+/** Follow the pointer within the zoomed video, keeping a 1x desktop centered. */
 export function computeVirtualMouseEdgePan(
   params: VirtualMouseEdgePanParams
 ): ViewportTransform {
@@ -536,7 +541,7 @@ export function computeVirtualMouseEdgePan(
   } = params;
 
   const zoom = Math.min(
-    5,
+    MAX_MOBILE_VIEWPORT_ZOOM,
     Math.max(1, Number.isFinite(viewport.zoom) ? viewport.zoom : 1)
   );
   if (zoom <= 1.005) {
@@ -602,98 +607,27 @@ export function resetZoom1EdgePan(vp: ViewportTransform): ViewportTransform {
   return vp;
 }
 
-/**
- * 4-Way Scroll Cross D-Pad joystick physics (Fig. 6):
- * - Compensates for `cssRotated90` software landscape rotation;
- * - Clamps puck deflection within `CROSS_PUCK_MAX_RADIUS_PX` (36px);
- * - Enforces `CROSS_DEADZONE_PX` (5px);
- * - Locks into pure vertical or horizontal scrolling within a +/-22deg corridor around the
- *   4 cardinal axes so vertical scrolling never wobbles horizontally;
- * - Outputs quadratic smooth scroll rates matching `sendRemoteWheel` sign conventions:
- *   Up (`puckY < 0`) -> `wheelDy > 0`, Down (`puckY > 0`) -> `wheelDy < 0`,
- *   Left (`puckX < 0`) -> `wheelDx > 0`, Right (`puckX > 0`) -> `wheelDx < 0`.
- */
+/** The thumb controls speed, not distance. Return near center before changing axes. */
 export function computeWheelCrossVector(
-  rawOffsetXPx: number,
-  rawOffsetYPx: number,
-  cssRotated90: boolean | 0 | 90 | -90
+  rawOffsetXPx: number, rawOffsetYPx: number, cssRotated90: boolean | 0 | 90 | -90,
+  previous?: WheelCrossVector
 ): WheelCrossVector {
-  const rotDeg = toRotDeg(cssRotated90);
-  const lx = normalizeZero(
-    rotDeg === 90 ? rawOffsetYPx : rotDeg === -90 ? -rawOffsetYPx : rawOffsetXPx
-  );
-  const ly = normalizeZero(
-    rotDeg === 90 ? -rawOffsetXPx : rotDeg === -90 ? rawOffsetXPx : rawOffsetYPx
-  );
-  const rawDist = Math.hypot(lx, ly);
-
-  if (!Number.isFinite(rawDist) || rawDist <= 0) {
-    return {
-      puckX: 0,
-      puckY: 0,
-      wheelDx: 0,
-      wheelDy: 0,
-      activeDir: null,
-    };
+  const { dx, dy } = computeToggleMoveDelta(rawOffsetXPx, rawOffsetYPx, cssRotated90);
+  const zero = { puckX: 0, puckY: 0, wheelDx: 0, wheelDy: 0, activeDir: null };
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return zero;
+  if (Math.hypot(dx, dy) <= CROSS_DEADZONE_PX) return { ...zero, puckX: dx, puckY: dy };
+  if (Math.abs(dx) === Math.abs(dy)) return previous ?? zero;
+  let horizontal = Math.abs(dx) > Math.abs(dy);
+  if (previous?.activeDir) {
+    const wasHorizontal = previous.puckX !== 0;
+    if (horizontal !== wasHorizontal && Math.abs(wasHorizontal ? dx : dy) > 8) {
+      horizontal = wasHorizontal;
+    }
   }
-
-  const clampedDist = Math.min(CROSS_PUCK_MAX_RADIUS_PX, rawDist);
-  const scale = clampedDist / rawDist;
-  let puckX = normalizeZero(lx * scale);
-  let puckY = normalizeZero(ly * scale);
-
-  if (clampedDist <= CROSS_DEADZONE_PX) {
-    return {
-      puckX,
-      puckY,
-      wheelDx: 0,
-      wheelDy: 0,
-      activeDir: null,
-    };
-  }
-
-  const angleFromHorizontalDeg =
-    Math.atan2(Math.abs(puckY), Math.abs(puckX)) * (180 / Math.PI);
-
-  let ux: number;
-  let uy: number;
-  let activeDir: WheelCrossDirection;
-
-  if (angleFromHorizontalDeg <= CROSS_AXIS_SNAP_DEG) {
-    const signX = puckX < 0 ? -1 : 1;
-    puckX = normalizeZero(signX * clampedDist);
-    puckY = 0;
-    ux = signX;
-    uy = 0;
-    activeDir = signX < 0 ? "left" : "right";
-  } else if (angleFromHorizontalDeg >= 90 - CROSS_AXIS_SNAP_DEG) {
-    const signY = puckY < 0 ? -1 : 1;
-    puckX = 0;
-    puckY = normalizeZero(signY * clampedDist);
-    ux = 0;
-    uy = signY;
-    activeDir = signY < 0 ? "up" : "down";
-  } else {
-    ux = puckX / clampedDist;
-    uy = puckY / clampedDist;
-    activeDir = "diagonal";
-  }
-
-  const r = Math.min(
-    1,
-    Math.max(
-      0,
-      (clampedDist - CROSS_DEADZONE_PX) /
-        Math.max(1, CROSS_PUCK_MAX_RADIUS_PX - CROSS_DEADZONE_PX)
-    )
-  );
-  const rate = 1.8 * r + 6.8 * r * r;
-
-  return {
-    puckX,
-    puckY,
-    wheelDx: normalizeZero(-ux * rate),
-    wheelDy: normalizeZero(-uy * rate),
-    activeDir,
-  };
+  const offset = horizontal ? dx : dy;
+  const value = Math.max(-CROSS_PUCK_MAX_RADIUS_PX, Math.min(CROSS_PUCK_MAX_RADIUS_PX, offset));
+  const units = Math.trunc(-120 * value / CROSS_PUCK_MAX_RADIUS_PX);
+  return horizontal
+    ? { ...zero, puckX: value, wheelDx: units, activeDir: value < 0 ? "left" : "right" }
+    : { ...zero, puckY: value, wheelDy: units, activeDir: value < 0 ? "up" : "down" };
 }

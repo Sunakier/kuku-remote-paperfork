@@ -6,7 +6,8 @@ import { Label } from "@/components/ui/label";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { MobileMouseGestures, readMouseInsets, type GestureFeedback, type MouseSurface, type Point } from "./utils/mobileMouseGestures";
 import {
   capturePointerSafe,
   copyTextSafe,
@@ -54,7 +55,6 @@ import {
 import {
   applyLayoutBoxZoomToElement,
   autoPanForCursor,
-  clampViewport,
   clientToRemoteNorm,
   computeTrackpadDelta,
   DEFAULT_VIEWPORT,
@@ -65,6 +65,7 @@ import {
   panViewportToRevealPoint,
   pinchZoomAround,
   saveDesktopTouchMode,
+  settleTouchViewport,
   type DesktopTouchMode,
   type ViewportTransform,
 } from "./utils/kukuDesktopInput";
@@ -986,47 +987,9 @@ export default function App() {
     clientY: -9999,
   });
   const hardwareTrackpadPointerIdRef = useRef<number | null>(null);
-  const touchGestureRef = useRef<{
-    pointers: Map<number, { x: number; y: number; startX: number; startY: number; downAt: number }>;
-    moved: boolean;
-    longPressTimer: number;
-    longPressed: boolean;
-    lastTapAt: number;
-    doubleTapDragging: boolean;
-    twoFingerActive: boolean;
-    twoFingerMode: "undecided" | "scroll" | "pinch_pan";
-    twoFingerDownAt: number;
-    twoFingerMoved: number;
-    initDist: number;
-    initMidX: number;
-    initMidY: number;
-    prevDist: number;
-    prevMidX: number;
-    prevMidY: number;
-    directDownActive: boolean;
-    touchActionMode: "idle" | "pan" | "direct_drag";
-    directStartNorm: { nx: number; ny: number };
-  }>({
-    pointers: new Map(),
-    moved: false,
-    longPressTimer: 0,
-    longPressed: false,
-    lastTapAt: 0,
-    doubleTapDragging: false,
-    twoFingerActive: false,
-    twoFingerMode: "undecided",
-    twoFingerDownAt: 0,
-    twoFingerMoved: 0,
-    initDist: 0,
-    initMidX: 0,
-    initMidY: 0,
-    prevDist: 0,
-    prevMidX: 0,
-    prevMidY: 0,
-    directDownActive: false,
-    touchActionMode: "idle",
-    directStartNorm: { nx: 0.5, ny: 0.5 },
-  });
+  const [gestures] = useState(() => new MobileMouseGestures());
+  const [mouseFeedback, setMouseFeedback] = useState<GestureFeedback>(null);
+  const mouseInsetsRef = useRef({ left: 0, right: 0, top: 0, bottom: 0 });
   const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>(
     () => initialStageDisplayPrefs.qualityPreset
   );
@@ -8031,8 +7994,14 @@ export default function App() {
   }, [activeHostId]);
 
   useEffect(() => {
+    lastDesktopPosRef.current = { x: 32768, y: 32768 };
+    lastDesktopFocusNormRef.current = { x: 0.5, y: 0.5 };
+  }, [activeHostId, activeTargetId]);
+
+  useEffect(() => {
     const showInitCursor = isMobileClient() && activeIsDesktop && desktopTouchMode === "trackpad";
-    virtualCursorRef.current = { x: 0.5, y: 0.5, visible: showInitCursor, dragging: false };
+    const { x, y } = lastDesktopFocusNormRef.current;
+    virtualCursorRef.current = { x, y, visible: showInitCursor, dragging: false };
     setVirtualCursor(virtualCursorRef.current);
   }, [activeHostId, activeTargetId, activeIsDesktop, desktopTouchMode]);
 
@@ -8150,7 +8119,7 @@ export default function App() {
     reconcileSmartClipboard,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     viewOnlyModeRef.current = viewOnlyMode;
   }, [viewOnlyMode]);
 
@@ -9604,6 +9573,49 @@ export default function App() {
     }, 2500);
   }, []);
 
+  // Keep delayed presses scoped to the old host even during a hot monitor switch.
+  const resetMobileMouse = useCallback((hostId?: string | null) => {
+    gestures.cancel();
+    for (const bit of [1, 2, 8]) {
+      if ((heldEdgeModifiersRef.current & bit) && hostId) {
+        heldEdgeModifiersRef.current &= ~bit;
+        void remoteApi.sendRemoteHidKey(hostId, 0xe0 + Math.log2(bit), false, heldEdgeModifiersRef.current).catch(() => {});
+      }
+    }
+    if (heldFloatingButtonsRef.current && hostId) {
+      const pos = lastDesktopPosRef.current;
+      void remoteApi.sendRemotePointer(hostId, false, 0, pos.x, pos.y).catch(() => {});
+    }
+    heldFloatingButtonsRef.current = 0;
+    hardwareTrackpadPointerIdRef.current = null;
+    rightClickModeHeldRef.current = false;
+    setRightClickModeHeld(false);
+    setMouseFeedback(null);
+    if (virtualCursorRef.current.dragging) {
+      virtualCursorRef.current = { ...virtualCursorRef.current, dragging: false };
+      setVirtualCursor(virtualCursorRef.current);
+    }
+  }, [gestures]);
+
+  useLayoutEffect(() => {
+    if (!activeIsDesktop) return;
+    const cancel = () => resetMobileMouse(activeHostId);
+    const visibility = () => { if (document.hidden) cancel(); };
+    window.addEventListener("blur", cancel);
+    window.addEventListener("pagehide", cancel);
+    window.addEventListener("kuku-system-pip", cancel);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("pagehide", cancel);
+      window.removeEventListener("kuku-system-pip", cancel);
+      document.removeEventListener("visibilitychange", visibility);
+      cancel();
+    };
+  }, [activeHostId, activeTargetId, activeIsDesktop, activeSection, viewOnlyMode, desktopTouchMode,
+    activeHostConnected, activeTargetStatus, cssRotated90, miniPipOpen, streamShouldRun,
+    hasFirstFrame, streamReconnectNonce, resetMobileMouse]);
+
   const handleCanvasPointer = useCallback(
     (
       phase: "down" | "move" | "up",
@@ -9613,7 +9625,10 @@ export default function App() {
         blurFocusedStageControlElement();
       }
       const canvas = canvasRef.current;
-      if (!canvas || !activeHost || !activeTarget) return;
+      if (!canvas || !activeHost || !activeTarget) {
+        if (phase === "up" && e.pointerType === "touch") gestures.cancel();
+        return;
+      }
       const nowMs = performance.now();
       if (!viewOnlyModeRef.current) {
         lastStageUserInputAtRef.current = nowMs;
@@ -9624,7 +9639,10 @@ export default function App() {
         cachedCanvasRectRef.current = canvas.getBoundingClientRect();
       }
       const rect = cachedCanvasRectRef.current;
-      if (rect.width <= 0 || rect.height <= 0) return;
+      if (rect.width <= 0 || rect.height <= 0) {
+        if (phase === "up" && e.pointerType === "touch") gestures.cancel();
+        return;
+      }
 
       const isRot90: CssStageRotationDeg = cssRotated90Ref.current;
       const rawNx =
@@ -9663,36 +9681,13 @@ export default function App() {
         const innerWrapScreenH = Math.max(120, wrapRect.height - wrapPadBottom);
         const obs = mobileObstacleRef.current;
         const hasOverlayImeObs = obs.bottomObstaclePx > 0 || obs.rightObstaclePx > 0;
-        const effBoxW =
-          hasOverlayImeObs && obs.effBoxW > 0
-            ? obs.effBoxW
-            : isRot90 !== 0
-            ? stageRect.height
-            : stageRect.width;
-        const effBoxH =
-          hasOverlayImeObs && obs.effBoxH > 0
-            ? obs.effBoxH
-            : isRot90 !== 0
-            ? stageRect.width
-            : stageRect.height;
         const rawEffWrapW = isRot90 !== 0 ? innerWrapScreenH : innerWrapScreenW;
         const rawEffWrapH = isRot90 !== 0 ? innerWrapScreenW : innerWrapScreenH;
         const effWrapW = hasOverlayImeObs ? Math.max(rawEffWrapW, obs.effWrapW) : rawEffWrapW;
         const effWrapH = hasOverlayImeObs ? Math.max(rawEffWrapH, obs.effWrapH) : rawEffWrapH;
-        const remoteAspect =
-          (streamDimsRef.current.w || activeTarget.resolution[0] || 1920) /
-          Math.max(1, streamDimsRef.current.h || activeTarget.resolution[1] || 1080);
-        const setVp = (next: ViewportTransform, commitReactState = false) => {
+        // Each gesture computes its own bounds, including temporary edge over-pan.
+        const setVp = (clamped: ViewportTransform, commitReactState = false) => {
           const prev = viewportRef.current;
-          const clamped = clampViewport(
-            next,
-            effBoxW,
-            effBoxH,
-            effWrapW,
-            effWrapH,
-            obs.bottomObstaclePx,
-            obs.rightObstaclePx
-          );
           viewportRef.current = clamped;
           if (stageTransformDomRef.current && !stageMetricsRef.current) {
             applyLayoutBoxZoomToElement(stageTransformDomRef.current, clamped);
@@ -9732,24 +9727,6 @@ export default function App() {
             scheduleCursorAutoHide();
           }
         };
-        const effectiveModifiers = stickyModifiersRef.current | heldEdgeModifiersRef.current;
-        const clickBtnMask = rightClickModeHeldRef.current ? 2 : 1;
-        const projectDesktopTouchClientNorm = (cx: number, cy: number) => {
-          const dm = !isMobileClient() ? stageMetricsRef.current : null;
-          return dm
-            ? projectClientToStageNorm({
-                clientX: cx,
-                clientY: cy,
-                viewportClientLeft: wrapRect.left,
-                viewportClientTop: wrapRect.top,
-                viewportClientWidth: wrapRect.width,
-                viewportClientHeight: wrapRect.height,
-                metrics: dm,
-                cssRotated90: isRot90,
-              })
-            : clientToRemoteNorm(cx, cy, stageRect, viewportRef.current, isRot90);
-        };
-
         // Detect external tablet/phone hardware trackpads (e.g. Vivo Pad5 Pro Magic Keyboard,
         // Android `TouchpadInputMapper`) where hover moves arrive as `pointerType === "mouse"`,
         // while tap-to-click / physical clickpad presses arrive as `pointerType === "touch"`
@@ -9765,7 +9742,7 @@ export default function App() {
             if (phase === "up") {
               hardwareTrackpadPointerIdRef.current = null;
             }
-          } else if (phase === "down" && touchGestureRef.current.pointers.size === 0) {
+          } else if (phase === "down" && !gestures.active) {
             const hoverSnap = lastHardwareMouseHoverRef.current;
             const nearHoveredCursor =
               hoverSnap.at > 0 &&
@@ -9778,501 +9755,133 @@ export default function App() {
           }
         }
 
-        // ---- KuKu-Remote Mobile/Tablet Touch Control (Trackpad + Direct Touch + Pinch Zoom) ----
         if (e.pointerType === "touch" && !isExternalTrackpadTouchClick) {
-          const g = touchGestureRef.current;
-          const clearLongPress = () => {
-            if (g.longPressTimer) {
-              window.clearTimeout(g.longPressTimer);
-              g.longPressTimer = 0;
-            }
-          };
-
           if (phase === "down") {
+            if (!activeHost.connected || !hasFirstFrame) return;
             capturePointerSafe(e.currentTarget, e.pointerId);
-            g.pointers.set(e.pointerId, {
-              x: e.clientX,
-              y: e.clientY,
-              startX: e.clientX,
-              startY: e.clientY,
-              downAt: performance.now(),
-            });
-
-            if (g.pointers.size === 2) {
-              clearLongPress();
-              if (g.doubleTapDragging) {
-                g.doubleTapDragging = false;
-                const vc = virtualCursorRef.current;
-                updateVirtualCursor(vc.x, vc.y, desktopTouchMode === "trackpad", false);
-                if (!viewOnlyModeRef.current) {
-                  void remoteApi.sendRemotePointer(
-                    activeHost.host_id,
-                    false,
-                    0,
-                    Math.round(vc.x * 65535),
-                    Math.round(vc.y * 65535)
-                  );
-                }
-              }
-              if (g.directDownActive) {
-                g.directDownActive = false;
-                if (!viewOnlyModeRef.current) {
-                  void remoteApi.sendRemotePointer(
-                    activeHost.host_id,
-                    false,
-                    0,
-                    lastDesktopPosRef.current.x,
-                    lastDesktopPosRef.current.y
-                  );
-                }
-              }
-              g.touchActionMode = "idle";
-              const pts = Array.from(g.pointers.values());
-              const initDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-              const initMidX = (pts[0].x + pts[1].x) / 2;
-              const initMidY = (pts[0].y + pts[1].y) / 2;
-              g.twoFingerActive = true;
-              g.twoFingerMode = desktopTouchMode === "touch" ? "pinch_pan" : "undecided";
-              g.twoFingerDownAt = performance.now();
-              g.twoFingerMoved = 0;
-              g.initDist = initDist;
-              g.initMidX = initMidX;
-              g.initMidY = initMidY;
-              g.prevDist = initDist;
-              g.prevMidX = initMidX;
-              g.prevMidY = initMidY;
-              return;
+            if (!viewOnlyModeRef.current) promoteHybridMetaForPointerRef.current?.();
+            if (desktopTouchMode === "trackpad" && !virtualCursorRef.current.visible) {
+              const current = virtualCursorRef.current;
+              updateVirtualCursor(current.x, current.y, true, Boolean(heldFloatingButtonsRef.current));
             }
-
-            if (viewOnlyModeRef.current) return;
-
-            if (g.pointers.size === 1) {
-              g.moved = false;
-              g.longPressed = false;
-              g.twoFingerActive = false;
-              g.twoFingerMode = "undecided";
-
-              if (desktopTouchMode === "trackpad") {
-                const vc = virtualCursorRef.current;
-                const now = performance.now();
-                if (now - g.lastTapAt < 300) {
-                  // KuKu-Remote double-tap-and-drag: immediately press Left Mouse for smooth window drag/text selection!
-                  g.doubleTapDragging = true;
-                  g.lastTapAt = 0;
-                  updateVirtualCursor(vc.x, vc.y, true, true);
-                  void remoteApi.sendRemotePointer(
-                    activeHost.host_id,
-                    false,
-                    clickBtnMask,
-                    Math.round(vc.x * 65535),
-                    Math.round(vc.y * 65535)
-                  );
-                } else {
-                  updateVirtualCursor(vc.x, vc.y, true, false);
-                  clearLongPress();
-                  g.longPressTimer = window.setTimeout(() => {
-                    g.longPressTimer = 0;
-                    if (!g.moved && g.pointers.size === 1 && !g.twoFingerActive) {
-                      g.longPressed = true;
-                      navigator.vibrate?.(18);
-                      const cur = virtualCursorRef.current;
-                      const px = Math.round(cur.x * 65535);
-                      const py = Math.round(cur.y * 65535);
-                      void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py).then(() => {
-                        void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
-                      });
-                    }
-                  }, 420);
-                }
-              } else {
-                // Direct Touch mode: defer button-down until tap release or unzoomed drag so
-                // 1-finger drag when zoomed (or keyboard-occluded) cleanly pans the screen 1:1
-                // while Virtual Mouse ("大鼠标") handles remote mouse cursor drag!
-                const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
-                  e.clientX,
-                  e.clientY
-                );
-                const px = Math.round(rx * 65535);
-                const py = Math.round(ry * 65535);
-                if (virtualCursorRef.current.visible) {
-                  updateVirtualCursor(rx, ry, false, false);
-                }
-                g.directDownActive = false;
-                g.touchActionMode = "idle";
-                g.directStartNorm = { nx: rx, ny: ry };
-                clearLongPress();
-                g.longPressTimer = window.setTimeout(() => {
-                  g.longPressTimer = 0;
-                  if (!g.moved && g.pointers.size === 1 && !g.twoFingerActive) {
-                    g.longPressed = true;
-                    g.directDownActive = false;
-                    g.touchActionMode = "idle";
-                    lastDesktopPosRef.current = { x: px, y: py };
-                    lastDesktopFocusNormRef.current = { x: rx, y: ry };
-                    navigator.vibrate?.(18);
-                    void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py).then(() =>
-                      remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py)
-                    );
-                  }
-                }, 420);
-              }
-            }
-            void effectiveModifiers;
-            return;
           }
-
-          if (phase === "move") {
-            const p = g.pointers.get(e.pointerId);
-            if (!p) return;
-            const dxPx = e.clientX - p.x;
-            const dyPx = e.clientY - p.y;
-            p.x = e.clientX;
-            p.y = e.clientY;
-
-            if (g.pointers.size >= 2) {
-              const pts = Array.from(g.pointers.values());
-              const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-              const midX = (pts[0].x + pts[1].x) / 2;
-              const midY = (pts[0].y + pts[1].y) / 2;
-              const rawMidDx = midX - g.prevMidX;
-              const rawMidDy = midY - g.prevMidY;
-              const midDx =
-                isRot90 === 90 ? rawMidDy : isRot90 === -90 ? -rawMidDy : rawMidDx;
-              const midDy =
-                isRot90 === 90 ? -rawMidDx : isRot90 === -90 ? rawMidDx : rawMidDy;
-              const prevDist = g.prevDist || curDist;
-              g.prevDist = curDist;
-              g.prevMidX = midX;
-              g.prevMidY = midY;
-              g.twoFingerMoved += Math.hypot(midDx, midDy);
-
-              // Scroll-First 2-Finger Intent Lock:
-              // Sliding two fingers up/down/sideways locks cleanly into wheel scroll and NEVER
-              // triggers accidental zoom; intentional radial pinch locks into simultaneous zoom+pan!
-              if (g.twoFingerMode === "undecided") {
-                const rawSpanDelta = Math.abs(curDist - g.initDist);
-                const rawTotalMidX = midX - g.initMidX;
-                const rawTotalMidY = midY - g.initMidY;
-                const totalMidMove = Math.hypot(rawTotalMidX, rawTotalMidY);
-                const totalVertMove = Math.abs(
-                  isRot90 === 90
-                    ? -rawTotalMidX
-                    : isRot90 === -90
-                    ? rawTotalMidX
-                    : rawTotalMidY
-                );
-                const d0x = pts[0].x - pts[0].startX;
-                const d0y = pts[0].y - pts[0].startY;
-                const d1x = pts[1].x - pts[1].startX;
-                const d1y = pts[1].y - pts[1].startY;
-                const sameDirection = d0x * d1x + d0y * d1y > 0;
-
-                if (
-                  (totalVertMove >= 8 && rawSpanDelta < 28) ||
-                  (totalMidMove >= 10 && sameDirection && totalMidMove >= rawSpanDelta * 0.72)
-                ) {
-                  g.twoFingerMode = "scroll";
-                } else if (
-                  g.initDist > 22 &&
-                  rawSpanDelta >= 26 &&
-                  rawSpanDelta > totalMidMove * 1.12
-                ) {
-                  g.twoFingerMode = "pinch_pan";
-                } else {
-                  return;
-                }
-              }
-
-              if (g.twoFingerMode === "scroll") {
-                if (!viewOnlyModeRef.current && (Math.abs(midDx) > 0.3 || Math.abs(midDy) > 0.3)) {
-                  void remoteApi.sendRemoteWheel(activeHost.host_id, false, midDx * 1.65, midDy * 1.65);
-                }
-                return;
-              }
-
-              // Simultaneous 2-finger pinch-zoom + free 2D canvas drag (up / down / left / right)
-              const frameScale = prevDist > 16 && curDist > 16 ? curDist / prevDist : 1;
-              const nextRawZoom = viewportRef.current.zoom * frameScale;
-              const anchor =
-                desktopTouchMode === "trackpad" && virtualCursorRef.current.visible
-                  ? { nx: virtualCursorRef.current.x, ny: virtualCursorRef.current.y }
-                  : projectDesktopTouchClientNorm(midX, midY);
-              setVp(
-                pinchZoomAround(
-                  viewportRef.current,
-                  nextRawZoom,
-                  anchor.nx,
-                  anchor.ny,
-                  midDx,
-                  midDy,
-                  effBoxW,
-                  effBoxH,
-                  effWrapW,
-                  effWrapH,
-                  obs.bottomObstaclePx,
-                  obs.rightObstaclePx
-                )
-              );
-              return;
-            }
-
-            if (g.twoFingerActive || g.longPressed) return;
-            const totalDisp = Math.hypot(e.clientX - p.startX, e.clientY - p.startY);
-            const justCrossedSlop = !g.moved && totalDisp > 8;
-            if (justCrossedSlop) {
-              g.moved = true;
-              clearLongPress();
-            }
-
-            if (desktopTouchMode === "trackpad") {
-              if (viewOnlyModeRef.current) return;
-              const { dnx, dny } = computeTrackpadDelta(
-                dxPx,
-                dyPx,
-                wrapRect.width || stageRect.width,
-                wrapRect.height || stageRect.height,
-                viewportRef.current.zoom,
-                pointerSpeed,
-                isRot90,
-                remoteAspect
-              );
-              const nextX = Math.min(1, Math.max(0, virtualCursorRef.current.x + dnx));
-              const nextY = Math.min(1, Math.max(0, virtualCursorRef.current.y + dny));
-              const heldBtns = (g.doubleTapDragging ? clickBtnMask : 0) | heldFloatingButtonsRef.current;
-              updateVirtualCursor(nextX, nextY, true, heldBtns !== 0);
-              const panned = autoPanForCursor(
-                nextX,
-                nextY,
-                viewportRef.current,
-                effBoxW,
-                effBoxH,
-                effWrapW,
-                effWrapH,
-                obs.bottomObstaclePx,
-                obs.rightObstaclePx
-              );
-              if (panned !== viewportRef.current) setVp(panned);
-              void remoteApi.sendRemotePointer(
-                activeHost.host_id,
-                false,
-                heldBtns,
-                Math.round(nextX * 65535),
-                Math.round(nextY * 65535)
-              );
-            } else {
-              if (!g.moved) return;
-              if (justCrossedSlop && g.touchActionMode === "idle") {
-                const canPanStage =
-                  viewOnlyModeRef.current ||
-                  isViewportPannable(
-                    viewportRef.current,
-                    effBoxW,
-                    effBoxH,
-                    effWrapW,
-                    effWrapH,
-                    obs.bottomObstaclePx,
-                    obs.rightObstaclePx
-                  );
-                if (canPanStage) {
-                  g.touchActionMode = "pan";
-                  const initDx = e.clientX - p.startX;
-                  const initDy = e.clientY - p.startY;
-                  setVp(
-                    panViewportByPixels(
-                      viewportRef.current,
-                      initDx,
-                      initDy,
-                      effBoxW,
-                      effBoxH,
-                      effWrapW,
-                      effWrapH,
-                      isRot90,
-                      obs.bottomObstaclePx,
-                      obs.rightObstaclePx
-                    )
-                  );
-                  return;
-                }
-                if (viewOnlyModeRef.current) return;
-                g.touchActionMode = "direct_drag";
-                g.directDownActive = true;
-                const startPx = Math.round(g.directStartNorm.nx * 65535);
-                const startPy = Math.round(g.directStartNorm.ny * 65535);
-                lastDesktopPosRef.current = { x: startPx, y: startPy };
-                lastDesktopFocusNormRef.current = {
-                  x: g.directStartNorm.nx,
-                  y: g.directStartNorm.ny,
-                };
-                void remoteApi.sendRemotePointer(
-                  activeHost.host_id,
-                  false,
-                  clickBtnMask,
-                  startPx,
-                  startPy
-                );
-              }
-              if (g.touchActionMode === "pan") {
-                setVp(
-                  panViewportByPixels(
-                    viewportRef.current,
-                    dxPx,
-                    dyPx,
-                    effBoxW,
-                    effBoxH,
-                    effWrapW,
-                    effWrapH,
-                    isRot90,
-                    obs.bottomObstaclePx,
-                    obs.rightObstaclePx
-                  )
-                );
-                return;
-              }
-              if (!viewOnlyModeRef.current && g.directDownActive) {
-                const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
-                  e.clientX,
-                  e.clientY
-                );
-                const px = Math.round(rx * 65535);
-                const py = Math.round(ry * 65535);
-                lastDesktopPosRef.current = { x: px, y: py };
-                lastDesktopFocusNormRef.current = { x: rx, y: ry };
-                void remoteApi.sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py);
-              }
-            }
-            return;
+          // Project into the unscaled video box once; all recognizers use the same axes.
+          const local = (x: number, y: number) => isRot90 === 90
+            ? { x: y - stageRect.top, y: stageRect.right - x }
+            : isRot90 === -90 ? { x: stageRect.bottom - y, y: x - stageRect.left }
+            : { x: x - stageRect.left, y: y - stageRect.top };
+          const width = isRot90 ? stageRect.height : stageRect.width;
+          const height = isRot90 ? stageRect.width : stageRect.height;
+          const stageLeft = isRot90 === 90 ? stageRect.top - wrapRect.top :
+            isRot90 === -90 ? wrapRect.bottom - stageRect.bottom : stageRect.left - wrapRect.left;
+          const stageTop = isRot90 === 90 ? wrapRect.right - stageRect.right :
+            isRot90 === -90 ? stageRect.left - wrapRect.left : stageRect.top - wrapRect.top;
+          const unit = (v: number) => Math.min(1, Math.max(0, v));
+          const project = (p: Point, clamp: boolean) => {
+            const vp = viewportRef.current;
+            const x = 0.5 + (p.x / Math.max(1, width) - 0.5) / vp.zoom - vp.panX;
+            const y = 0.5 + (p.y / Math.max(1, height) - 0.5) / vp.zoom - vp.panY;
+            if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+            return { x: unit(x), y: unit(y) };
+          };
+          const box = [width, height, effWrapW, effWrapH] as const;
+          const obstacles = [obs.bottomObstaclePx, obs.rightObstaclePx] as const;
+          if (refreshRectsNow) {
+            mouseInsetsRef.current = readMouseInsets(wrapEl);
           }
-
-          // phase === "up"
-          clearLongPress();
-          const upPtr = g.pointers.get(e.pointerId);
-          g.pointers.delete(e.pointerId);
-
-          if (g.twoFingerActive) {
-            if (g.pointers.size === 0) {
-              if (
-                !viewOnlyModeRef.current &&
-                desktopTouchMode === "trackpad" &&
-                g.twoFingerMode === "undecided" &&
-                g.twoFingerMoved < 16 &&
-                performance.now() - g.twoFingerDownAt < 280
-              ) {
-                // 2-finger tap = instant Right Click!
-                void preSyncLocalClipboardForContextMenu(activeHost, activeTarget);
-                const cur = virtualCursorRef.current;
-                const px = Math.round(cur.x * 65535);
-                const py = Math.round(cur.y * 65535);
-                void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py).then(() => {
-                  void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
-                });
-              }
-              g.twoFingerActive = false;
-              g.twoFingerMode = "undecided";
-              setViewport(viewportRef.current);
-              setVirtualCursor({ ...virtualCursorRef.current });
-            }
-            return;
-          }
-
-          setViewport((prev) =>
-            prev.zoom === viewportRef.current.zoom &&
-            prev.panX === viewportRef.current.panX &&
-            prev.panY === viewportRef.current.panY
-              ? prev
-              : viewportRef.current
-          );
-          setVirtualCursor((prev) =>
-            prev.x === virtualCursorRef.current.x &&
-            prev.y === virtualCursorRef.current.y &&
-            prev.visible === virtualCursorRef.current.visible &&
-            prev.dragging === virtualCursorRef.current.dragging
-              ? prev
-              : { ...virtualCursorRef.current }
-          );
-
-          if (viewOnlyModeRef.current) {
-            g.directDownActive = false;
-            g.touchActionMode = "idle";
-            return;
-          }
-
-          const isCancelled = e.type === "pointercancel";
-
-          if (desktopTouchMode === "trackpad") {
-            const cur = virtualCursorRef.current;
-            const px = Math.round(cur.x * 65535);
-            const py = Math.round(cur.y * 65535);
-            if (g.doubleTapDragging) {
-              g.doubleTapDragging = false;
-              updateVirtualCursor(cur.x, cur.y, true, false);
-              void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
-            } else if (
-              !isCancelled &&
-              !g.moved &&
-              !g.longPressed &&
-              upPtr &&
-              performance.now() - upPtr.downAt < 280
-            ) {
-              g.lastTapAt = performance.now();
-              void remoteApi.sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py).then(() => {
-                void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+          const surface: MouseSurface = {
+            mode: desktopTouchMode,
+            mainButton: rightClickModeHeldRef.current ? 2 : 1,
+            shortSide: Math.min(effWrapW, effWrapH),
+            readOnly: viewOnlyModeRef.current,
+            held: () => heldFloatingButtonsRef.current,
+            canPan: isViewportPannable(viewportRef.current, ...box, ...obstacles) || wrapPadBottom > 0 ||
+              wrapPadLeft > 0 || wrapPadRight > 0,
+            project,
+            cursor: () => desktopTouchMode === "trackpad" ? virtualCursorRef.current : lastDesktopFocusNormRef.current,
+            offset: (dx, dy) => {
+              const cur = virtualCursorRef.current;
+              const vp = viewportRef.current;
+              const { dnx, dny } = computeTrackpadDelta(dx, dy, width, height, vp.zoom, pointerSpeed);
+              const x = unit(cur.x + dnx);
+              const y = unit(cur.y + dny);
+              const inset = mouseInsetsRef.current;
+              const panned = autoPanForCursor(x, y, vp, ...box, ...obstacles, {
+                centerX: stageLeft + width / 2, centerY: stageTop + height / 2,
+                previousX: cur.x, previousY: cur.y,
+                left: inset.left, top: inset.top,
+                right: effWrapW - inset.right, bottom: effWrapH - inset.bottom,
               });
-            }
-          } else if (g.directDownActive) {
-            g.directDownActive = false;
-            g.touchActionMode = "idle";
-            const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
-              e.clientX,
-              e.clientY
-            );
-            const px = Math.round(rx * 65535);
-            const py = Math.round(ry * 65535);
-            lastDesktopPosRef.current = { x: px, y: py };
-            lastDesktopFocusNormRef.current = { x: rx, y: ry };
-            void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
-          } else if (g.touchActionMode === "pan") {
-            g.touchActionMode = "idle";
-          } else if (
-            !isCancelled &&
-            !g.moved &&
-            !g.longPressed &&
-            upPtr &&
-            performance.now() - upPtr.downAt < 300
-          ) {
-            const tapNx = g.directStartNorm.nx;
-            const tapNy = g.directStartNorm.ny;
-            const px = Math.round(tapNx * 65535);
-            const py = Math.round(tapNy * 65535);
-            lastDesktopPosRef.current = { x: px, y: py };
-            lastDesktopFocusNormRef.current = { x: tapNx, y: tapNy };
-            g.lastTapAt = performance.now();
-            void remoteApi
-              .sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py)
-              .then(() => remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py));
-            if (obs.bottomObstaclePx > 12) {
-              const stageOffsetTop = Math.max(0, (effWrapH - effBoxH) / 2);
-              const stageOffsetLeft = Math.max(0, (effWrapW - effBoxW) / 2);
-              const revealed = panViewportToRevealPoint(
-                tapNx,
-                tapNy,
-                viewportRef.current,
-                effBoxW,
-                effBoxH,
-                effWrapW,
-                effWrapH,
-                obs.bottomObstaclePx,
-                obs.rightObstaclePx,
-                stageOffsetTop,
-                stageOffsetLeft
-              );
-              if (
-                Math.abs(revealed.panX - viewportRef.current.panX) > 0.002 ||
-                Math.abs(revealed.panY - viewportRef.current.panY) > 0.002
-              ) {
-                setVp(revealed, true);
+              if (panned !== vp) setVp(panned);
+              return { x, y };
+            },
+            pointer: ({ x, y }, buttons, dragging) => {
+              if (viewOnlyModeRef.current && buttons) return;
+              updateVirtualCursor(x, y, desktopTouchMode === "trackpad", dragging);
+              const pos = lastDesktopPosRef.current;
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, pos.x, pos.y).catch(() => {});
+            },
+            wheel: (dx, dy) => {
+              void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy).catch(() => {});
+            },
+            pan: (dx, dy) => setVp(panViewportByPixels(viewportRef.current, dx, dy, ...box, false, ...obstacles)),
+            pinch: (factor, anchor, dx, dy) => {
+              const vp = viewportRef.current;
+              const point = project(anchor, true)!;
+              setVp(pinchZoomAround(vp, vp.zoom * factor, point.x, point.y, dx, dy, ...box, ...obstacles));
+            },
+            reveal: ({ x, y }) => {
+              if (obs.bottomObstaclePx > 12 || obs.rightObstaclePx > 12) {
+                setVp(panViewportToRevealPoint(x, y, viewportRef.current, ...box,
+                  ...obstacles, stageTop, stageLeft), true);
               }
+            },
+            commit: (settle) => {
+              let vp = viewportRef.current;
+              if (settle && !hasOverlayImeObs && !wrapPadBottom && !wrapPadLeft && !wrapPadRight) {
+                vp = settleTouchViewport(vp, ...box, stageLeft + width / 2, stageTop + height / 2,
+                  mouseInsetsRef.current);
+                if (desktopTouchMode === "trackpad" && !viewOnlyModeRef.current) {
+                  const cur = virtualCursorRef.current;
+                  const inset = mouseInsetsRef.current;
+                  const insetAxis = (pos: number, pan: number, size: number, start: number, low: number, high: number) => {
+                    const center = start + size / 2;
+                    const span = Math.max(1, size * vp.zoom);
+                    const projected = center + (pos - 0.5 + pan) * span;
+                    const visible = Math.max(low, Math.min(high, projected));
+                    return unit(pos + (visible - projected) / span);
+                  };
+                  const x = insetAxis(cur.x, vp.panX, width, stageLeft, inset.left, effWrapW - inset.right);
+                  const y = insetAxis(cur.y, vp.panY, height, stageTop, inset.top, effWrapH - inset.bottom);
+                  if (Math.abs(x - cur.x) > 1e-6 || Math.abs(y - cur.y) > 1e-6) {
+                    surface.pointer({ x, y }, heldFloatingButtonsRef.current, false);
+                  }
+                }
+                setVp(vp);
+              }
+              committedViewportRef.current = vp;
+              setViewport(vp);
+              setVirtualCursor(virtualCursorRef.current);
+            },
+            feedback: (state) => {
+              setMouseFeedback(state);
+              if (state === "drag" || state === "right") triggerHapticSafe("light");
+            },
+            beforeRightClick: () => { void preSyncLocalClipboardForContextMenu(activeHost, activeTarget); },
+          };
+          if (phase === "move" && e.nativeEvent.getCoalescedEvents && gestures.active) {
+            const samples = e.nativeEvent.getCoalescedEvents();
+            if (samples.length) {
+              for (const event of samples) {
+                gestures.handle("move", { ...local(event.clientX, event.clientY),
+                  id: e.pointerId, time: event.timeStamp }, surface);
+              }
+              return;
             }
           }
+          const sample = local(e.clientX, e.clientY);
+          gestures.handle(e.type === "pointercancel" || e.type === "lostpointercapture" ? "cancel" : phase,
+            { ...sample, id: e.pointerId, time: e.timeStamp }, surface);
           return;
         }
 
@@ -10291,6 +9900,7 @@ export default function App() {
           promoteHybridMetaForPointerRef.current?.();
         }
 
+        if (phase === "down" && gestures.busy) gestures.cancel();
         // ---- Desktop Native Mouse / Trackpad Control (Zero-Lag, rAF-Coalesced Hover, Side Buttons) ----
         if (virtualCursorRef.current.visible) {
           updateVirtualCursor(virtualCursorRef.current.x, virtualCursorRef.current.y, false, false);
@@ -10680,6 +10290,9 @@ export default function App() {
       relativeMouseLocked,
       desktopTouchMode,
       pointerSpeed,
+      hasFirstFrame,
+      gestures,
+      preSyncLocalClipboardForContextMenu,
       scheduleCursorAutoHide,
     ]
   );
@@ -11993,8 +11606,7 @@ export default function App() {
           stickyModifiersRef.current = 0;
           setStickyModifiers(0);
         }
-        heldEdgeModifiersRef.current = 0;
-        heldFloatingButtonsRef.current = 0;
+        resetMobileMouse(prevHostId);
         heldMouseButtonsRef.current = 0;
         exitRelativeMouseLock(prevHostId, prevTargetId);
         if (prevHostId && prevTargetId) {
@@ -12031,7 +11643,7 @@ export default function App() {
           .catch(() => {});
       }
     },
-    [exitRelativeMouseLock, handleResetViewport, windowView.kind]
+    [exitRelativeMouseLock, handleResetViewport, windowView.kind, resetMobileMouse]
   );
   handleSelectStageTargetRef.current = handleSelectStageTarget;
 
@@ -13044,14 +12656,10 @@ export default function App() {
         stickyModifiersRef.current = 0;
         setStickyModifiers(0);
       }
-      heldEdgeModifiersRef.current = 0;
-      heldFloatingButtonsRef.current = 0;
+      resetMobileMouse(prevHostId);
       heldMouseButtonsRef.current = 0;
       virtualCursorRef.current = { ...virtualCursorRef.current, dragging: false };
       setVirtualCursor(virtualCursorRef.current);
-      touchGestureRef.current.pointers.clear();
-      touchGestureRef.current.directDownActive = false;
-      touchGestureRef.current.touchActionMode = "idle";
       exitRelativeMouseLock(prevHostId, prevTargetId);
       if (prevHostId && prevTargetId) {
         void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
@@ -13061,7 +12669,7 @@ export default function App() {
       setSpacePanHeld(false);
       spacePanHeldRef.current = false;
     },
-    [exitRelativeMouseLock]
+    [exitRelativeMouseLock, resetMobileMouse]
   );
 
   const applyStageWindowPayload = useCallback(
@@ -14431,10 +14039,13 @@ export default function App() {
       stageTransformDomRef={stageTransformDomRef}
       stageBackHandlerRef={stageBackHandlerRef}
       onCanvasPointer={handleCanvasPointer}
+      mouseFeedback={mouseFeedback}
       onCanvasWheel={handleCanvasWheel}
       onDesktopRightClick={handleDesktopRightClick}
       onFloatingMouseButton={(buttonMask, pressed) => {
-        if (!activeHost) return;
+        if (!activeHost || (pressed && viewOnlyModeRef.current)) return;
+        if (!pressed && !(heldFloatingButtonsRef.current & buttonMask)) return;
+        gestures.buttonChanged();
         if (pressed) {
           if ((buttonMask & 0x02) !== 0) {
             void preSyncLocalClipboardForContextMenu(activeHost, activeTarget);
@@ -14460,11 +14071,15 @@ export default function App() {
         );
       }}
       onFloatingWheelDelta={(dy, dx = 0) => {
-        if (!activeHost) return;
+        if (!activeHost || viewOnlyModeRef.current) return;
         void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy);
       }}
       onVirtualMousePointer={(buttonsMask, normX, normY) => {
         if (!activeHost || viewOnlyModeRef.current) return;
+        if (gestures.busy) gestures.cancel();
+        if ((buttonsMask & 2) && !(heldFloatingButtonsRef.current & 2)) {
+          void preSyncLocalClipboardForContextMenu(activeHost, activeTarget);
+        }
         const clampedNx = Math.min(1, Math.max(0, normX));
         const clampedNy = Math.min(1, Math.max(0, normY));
         const px = Math.round(clampedNx * 65535);
@@ -14526,7 +14141,7 @@ export default function App() {
         setDesktopTouchMode(m);
         saveDesktopTouchMode(m);
         if (
-          m === "trackpad" &&
+          m !== desktopTouchMode &&
           viewportRef.current.zoom <= 1.005 &&
           (Math.abs(viewportRef.current.panX) > 0.001 ||
             Math.abs(viewportRef.current.panY) > 0.001)
@@ -14575,13 +14190,22 @@ export default function App() {
       cssRotated90={cssRotated90}
       onToggleRotateScreen={handleToggleRotateScreen}
       rightClickModeHeld={rightClickModeHeld}
-      onRightClickModeHold={setRightClickModeHeld}
+      onRightClickModeHold={(held) => {
+        rightClickModeHeldRef.current = held;
+        setRightClickModeHeld(held);
+      }}
       onModifierHold={(bit, held) => {
+        if (!activeHost || (held && viewOnlyModeRef.current) ||
+            Boolean(heldEdgeModifiersRef.current & bit) === held) return;
         if (held) {
           heldEdgeModifiersRef.current |= bit;
         } else {
           heldEdgeModifiersRef.current &= ~bit;
         }
+        // KRP mouse packets carry buttons only. Send the matching left-side HID
+        // modifier separately so Shift/Ctrl/Command + a touch click works too.
+        void remoteApi.sendRemoteHidKey(activeHost.host_id, 0xe0 + Math.log2(bit), held,
+          heldEdgeModifiersRef.current | stickyModifiersRef.current).catch(() => {});
       }}
       remoteAudioEnabled={remoteAudioEnabled}
       onToggleRemoteAudio={() => {

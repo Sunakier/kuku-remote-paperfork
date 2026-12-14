@@ -242,13 +242,14 @@ function sendSealedJson(
 function sealAndSendBinaryNow(
   wasm: KukuWebWasmKernel,
   sess: WorkerHostSession,
-  rawPacket: Uint8Array
+  rawPacket: Uint8Array,
+  buttonTransition = false
 ): void {
   if (sess.closed || sess.ws.readyState !== WIRE_OPEN) return;
   const op = rawPacket[0];
   if (
     sess.ws.bufferedAmount > 262_144 &&
-    (op === OP_VIDEO_ACK || (op === 0x06 && rawPacket[2] === 0))
+    (op === OP_VIDEO_ACK || (op === 0x06 && !buttonTransition && rawPacket[2] === 0))
   ) {
     return;
   }
@@ -268,11 +269,7 @@ function flushCoalescedUplink(wasm: KukuWebWasmKernel, sess: WorkerHostSession):
     clearTimeout(sess.coalesceTimer);
     sess.coalesceTimer = null;
   }
-  if (sess.videoReorderTimer !== null) {
-    clearTimeout(sess.videoReorderTimer);
-    sess.videoReorderTimer = null;
-  }
-  sess.pendingVideoReorder.clear();
+  // Flushing a pointer burst must not evict the incoming video reorder queue.
   if (sess.closed || sess.ws.readyState !== WIRE_OPEN) {
     sess.pendingAbsMove = null;
     sess.pendingRelMove = null;
@@ -369,12 +366,12 @@ function sendSealedBinary(
     const yOrDy = dv.getInt32(7, true);
     if (buttons !== sess.lastPointerButtons) {
       sess.lastPointerButtons = buttons;
-      if (rel === 0) {
-        // Click packet already carries exact `(x, y)` — discard stale hover move!
+      if (rel === 0 && sess.pendingAbsMove?.buttons === 0) {
+        // Discard stale hover, but flush the final drag position before releasing.
         sess.pendingAbsMove = null;
       }
       flushCoalescedUplink(wasm, sess);
-      sealAndSendBinaryNow(wasm, sess, rawPacket);
+      sealAndSendBinaryNow(wasm, sess, rawPacket, true);
       return;
     }
     if (rel === 0) {

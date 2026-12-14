@@ -3415,6 +3415,7 @@ impl KrpRemoteClient {
             let mut ping_interval = tokio::time::interval(PING_INTERVAL);
             ping_interval.tick().await;
             let mut stashed_high: Option<OutboundItem> = None;
+            let mut last_pointer_state = None;
             loop {
                 let next_item = if let Some(item) = stashed_high.take() {
                     Some(item)
@@ -3454,13 +3455,20 @@ impl KrpRemoteClient {
                         OutboundItem::Binary(mut b)
                             if b.len() == 11 && b[0] == OP_INPUT_POINTER_MOUSE =>
                         {
-                            while let Ok(more) = high_rx.try_recv() {
-                                match more {
-                                    OutboundItem::Binary(ref next_b)
-                                        if try_coalesce_pointer_mouse(&mut b, next_b) => {}
-                                    other => {
-                                        stashed_high = Some(other);
-                                        break;
+                            // Never replace the coordinates on the first packet of a drag
+                            // (or its release) with a later move carrying the same mask.
+                            let state = (b[1], b[2]);
+                            let coalescible = last_pointer_state == Some(state);
+                            last_pointer_state = Some(state);
+                            if coalescible {
+                                while let Ok(more) = high_rx.try_recv() {
+                                    match more {
+                                        OutboundItem::Binary(ref next_b)
+                                            if try_coalesce_pointer_mouse(&mut b, next_b) => {}
+                                        other => {
+                                            stashed_high = Some(other);
+                                            break;
+                                        }
                                     }
                                 }
                             }

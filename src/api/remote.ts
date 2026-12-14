@@ -86,6 +86,8 @@ export interface MobileCameraPermissionStatus {
  * Automatically falls back to `invoke(...)` whenever the WebSocket is not currently open.
  */
 const liveFrameSockets = new Map<string, WebSocket>();
+// A zero mask may release the last held button. Only redundant hover is disposable.
+const framePointerButtons = new WeakMap<WebSocket, number>();
 const sessionTrafficBytes = new Map<string, number>();
 const lastFallbackAckAt = new Map<string, number>();
 const reusableAckBuf12 = new ArrayBuffer(12);
@@ -1826,7 +1828,7 @@ export const remoteApi = {
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      if (buttons === 0 && !relative && ws.bufferedAmount > 131_072) {
+      if (!relative && buttons === 0 && framePointerButtons.get(ws) === 0 && ws.bufferedAmount > 131_072) {
         return Promise.resolve();
       }
       reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
@@ -1835,6 +1837,7 @@ export const remoteApi = {
       reusablePtrView11.setInt32(3, xOrDx | 0, true);
       reusablePtrView11.setInt32(7, yOrDy | 0, true);
       ws.send(reusablePtrU8_11);
+      framePointerButtons.set(ws, buttons);
       return Promise.resolve();
     }
     return invoke<void>("send_remote_pointer", {

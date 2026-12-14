@@ -2,8 +2,8 @@ import { panelNavigation } from "./stagePanelKeys";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Hand, Keyboard, Maximize2, MousePointer2, Mouse, PictureInPicture2, SlidersHorizontal, X } from "lucide-react";
-import { useState } from "react";
-import { capturePointerSafe } from "../api/remote";
+import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
 
 interface MobileGestureGuideProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -41,6 +41,7 @@ export function MobileGestureGuide({ t, open, onClose }: MobileGestureGuideProps
       title: t("kuku.guideS2Title"),
       items: [
         [Hand, t("kuku.guideS2A"), t("kuku.guideS2ADesc")],
+        [Mouse, t("kuku.virtualMouse"), t("kuku.guideVirtualMouse")],
         [Keyboard, t("kuku.guideS2B"), t("kuku.guideS2BDesc")],
       ],
     },
@@ -135,77 +136,78 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
     onRightClickModeHold,
     onModifierHold,
   } = props;
-  const [shiftHeld, setShiftHeld] = useState(false);
-  const [cmdHeld, setCmdHeld] = useState(false);
+  const [modifiers, setModifiers] = useState(0);
+  const owners = useRef(new Map<number, number>());
+  const callbacks = useRef({ onRightClickModeHold, onModifierHold });
+  callbacks.current = { onRightClickModeHold, onModifierHold };
+  useLayoutEffect(() => {
+    const previous = callbacks.current;
+    const clear = () => {
+      for (const bit of owners.current.keys()) {
+        if (bit) previous.onModifierHold(bit, false);
+        else previous.onRightClickModeHold(false);
+      }
+      owners.current.clear();
+      setModifiers(0);
+    };
+    const checkHidden = () => { if (document.hidden) clear(); };
+    window.addEventListener("pagehide", clear);
+    window.addEventListener("blur", clear);
+    window.addEventListener("kuku-system-pip", clear);
+    document.addEventListener("visibilitychange", checkHidden);
+    return () => {
+      window.removeEventListener("pagehide", clear);
+      window.removeEventListener("blur", clear);
+      window.removeEventListener("kuku-system-pip", clear);
+      document.removeEventListener("visibilitychange", checkHidden);
+      clear();
+    };
+  }, [visible, isMacTarget]);
 
   if (!visible) return null;
-
+  const hold = (bit: number) => {
+    const end = (e: ReactPointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      if (owners.current.get(bit) !== e.pointerId) return;
+      owners.current.delete(bit);
+      if (!bit) onRightClickModeHold(false);
+      else {
+        setModifiers(value => value & ~bit);
+        onModifierHold(bit, false);
+      }
+    };
+    return {
+      onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (owners.current.has(bit)) return;
+        capturePointerSafe(e.currentTarget, e.pointerId);
+        owners.current.set(bit, e.pointerId);
+        triggerHapticSafe("light");
+        if (!bit) onRightClickModeHold(true);
+        else {
+          setModifiers(value => value | bit);
+          onModifierHold(bit, true);
+        }
+      },
+      onPointerUp: end, onPointerCancel: end, onLostPointerCapture: end,
+    };
+  };
+  const command = isMacTarget ? 0x08 : 0x01;
   return (
     <div className="kr-kuku-edge-zones kr-kuku-floating-ctl">
-      <Button variant="ghost" size="sm"
-        type="button"
-        aria-pressed={rightClickModeHeld}
-        className={`kr-kuku-edge-pill ${rightClickModeHeld ? "pressed" : ""}`}
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          capturePointerSafe(e.currentTarget, e.pointerId);
-          navigator.vibrate?.(8);
-          onRightClickModeHold(true);
-        }}
-        onPointerUp={(e) => {
-          e.stopPropagation();
-          onRightClickModeHold(false);
-        }}
-        onPointerCancel={() => onRightClickModeHold(false)}
-      >
-        {t("kuku.edgeRightClick")}
-      </Button>
-
-      <Button variant="ghost" size="sm"
-        type="button"
-        aria-pressed={shiftHeld}
-        className={`kr-kuku-edge-pill ${shiftHeld ? "pressed" : ""}`}
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          capturePointerSafe(e.currentTarget, e.pointerId);
-          setShiftHeld(true);
-          onModifierHold(0x02, true);
-        }}
-        onPointerUp={(e) => {
-          e.stopPropagation();
-          setShiftHeld(false);
-          onModifierHold(0x02, false);
-        }}
-        onPointerCancel={() => {
-          setShiftHeld(false);
-          onModifierHold(0x02, false);
-        }}
-      >
-        Shift
-      </Button>
-
-      <Button variant="ghost" size="sm"
-        type="button"
-        aria-pressed={cmdHeld}
-        className={`kr-kuku-edge-pill ${cmdHeld ? "pressed" : ""}`}
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          capturePointerSafe(e.currentTarget, e.pointerId);
-          setCmdHeld(true);
-          onModifierHold(isMacTarget ? 0x08 : 0x01, true);
-        }}
-        onPointerUp={(e) => {
-          e.stopPropagation();
-          setCmdHeld(false);
-          onModifierHold(isMacTarget ? 0x08 : 0x01, false);
-        }}
-        onPointerCancel={() => {
-          setCmdHeld(false);
-          onModifierHold(isMacTarget ? 0x08 : 0x01, false);
-        }}
-      >
-        {isMacTarget ? "⌘" : "Ctrl"}
-      </Button>
+      {[
+        { bit: 0, label: t("kuku.edgeRightClick") },
+        { bit: 2, label: "Shift" },
+        { bit: command, label: isMacTarget ? "⌘" : "Ctrl" },
+      ].map(({ bit, label }) => {
+        const pressed = bit ? Boolean(modifiers & bit) : rightClickModeHeld;
+        return (
+          <Button variant="ghost" size="sm" key={bit} type="button" aria-pressed={pressed}
+            className={`kr-kuku-edge-pill ${pressed ? "pressed" : ""}`} {...hold(bit)}>
+            {label}
+          </Button>
+        );
+      })}
     </div>
   );
 }

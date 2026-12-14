@@ -5,6 +5,7 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.webkit.WebView
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,12 +40,16 @@ object KukuHardwareInputBridge {
 
     private val activityResumedAndFocused = AtomicBoolean(false)
     private val stageCaptureRequested = AtomicBoolean(false)
+    @Volatile
+    var touchSlopPx = 0
+        private set
     private val lastA11yKeyCode = AtomicInteger(0)
     private val lastA11yAction = AtomicInteger(-1)
     private val lastA11yHandledAtMs = AtomicLong(0L)
 
     fun attachWebView(webView: WebView) {
         webViewRef = WeakReference(webView)
+        touchSlopPx = ViewConfiguration.get(webView.context).scaledTouchSlop
     }
 
     fun setActivityFocused(focused: Boolean) {
@@ -174,6 +179,20 @@ object KukuHardwareInputBridge {
      */
     fun observePointerMotion(ev: MotionEvent?): Boolean {
         if (ev == null) return false
+        // MainActivity calls us before WebView handles DOWN. Leave native scrolling,
+        // hover, hardware trackpads and the rest of the app on their normal paths.
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+            ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
+            isRemoteDesktopStageFocused()
+        ) {
+            webViewRef?.get()?.let { view ->
+                if (view.isAttachedToWindow) {
+                    touchSlopPx = ViewConfiguration.get(view.context).scaledTouchSlop
+                    view.requestUnbufferedDispatch(ev)
+                }
+            }
+        }
         val src = ev.source
         val isMouseOrTrackpad =
             (src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||

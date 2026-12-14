@@ -492,7 +492,7 @@ describe("touchVirtualMouseEngine - movement curves", () => {
 });
 
 describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
-  it("enforces deadzone, +/-22deg axis snap corridor, diagonal unlock, and wheelDx/wheelDy signs", () => {
+  it("enforces the wheel deadzone, dominant axis and wheelDx/wheelDy signs", () => {
     // Inside 5px deadzone -> zero scroll
     const dead = computeWheelCrossVector(3, -4, false);
     assert.equal(Math.hypot(dead.puckX, dead.puckY), CROSS_DEADZONE_PX);
@@ -505,7 +505,7 @@ describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
     const up = computeWheelCrossVector(Math.sin(upDegRad) * 28, -Math.cos(upDegRad) * 28, false);
     assert.equal(up.activeDir, "up");
     assert.equal(up.puckX, 0);
-    assertApprox(up.puckY, -28);
+    assertApprox(up.puckY, -Math.cos(upDegRad) * 28);
     assert.equal(up.wheelDx, 0);
     assert.ok(up.wheelDy > 0, `expected up wheelDy ${up.wheelDy} > 0`);
 
@@ -528,14 +528,14 @@ describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
     assert.equal(right.activeDir, "right");
     assert.equal(right.puckX, CROSS_PUCK_MAX_RADIUS_PX);
     assert.equal(right.puckY, 0);
-    assertApprox(right.wheelDx, -(1.8 + 6.8));
+    assertApprox(right.wheelDx, -120);
     assert.equal(right.wheelDy, 0);
 
-    // Diagonal 45deg -> unlocks both axes cleanly
+    // An ambiguous first sample cannot choose a scroll axis.
     const diag = computeWheelCrossVector(24, -24, false);
-    assert.equal(diag.activeDir, "diagonal");
-    assert.ok(diag.wheelDx < 0);
-    assert.ok(diag.wheelDy > 0);
+    assert.equal(diag.activeDir, null);
+    assert.equal(diag.wheelDx, 0);
+    assert.equal(diag.wheelDy, 0);
     assert.ok(Math.hypot(diag.puckX, diag.puckY) <= CROSS_PUCK_MAX_RADIUS_PX + 1e-6);
 
     // Rotated +90deg: raw screen +X maps to local -Y (UP -> wheelDy > 0)

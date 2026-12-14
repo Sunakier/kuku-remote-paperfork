@@ -1194,6 +1194,52 @@ canvas[data-crisp-webkit="1"] {
   flex-shrink: 0;
 }
 
+.kr-mouse-status {
+  position: absolute;
+  z-index: 22;
+  pointer-events: none;
+  top: calc(var(--kr-stage-safe-top, 0px) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 16px;
+  padding: 4px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: nowrap;
+  background: rgb(20 23 30 / 86%);
+  color: #fff;
+}
+
+.kr-mouse-body {
+  display: grid;
+  grid-template-columns: repeat(3, 48px);
+  grid-template-rows: repeat(2, 56px);
+  gap: 8px;
+  border-radius: 28px;
+  background: rgb(24 26 34 / 76%);
+  box-shadow: 0 0 0 4px rgb(24 26 34 / 76%);
+  pointer-events: auto;
+}
+.kr-mouse-body > button {
+  display: grid;
+  place-items: center;
+  border: 0;
+  touch-action: none;
+  padding: 0;
+  color: white;
+  background: rgb(255 255 255 / 12%);
+  font: 600 14px/1.5 system-ui, sans-serif;
+  border-radius: 12px;
+}
+.kr-mouse-body > button:first-child { border-top-left-radius: 28px; }
+.kr-mouse-body > button:nth-child(3) { border-top-right-radius: 28px; }
+.kr-mouse-body > button:nth-child(4) { border-bottom-left-radius: 28px; }
+.kr-mouse-body > button:last-child { border-bottom-right-radius: 28px; }
+.kr-mouse-body > button:is([aria-pressed="true"], :active) {
+  color: #14171e;
+  background: #fafafa;
+}
+.kr-stage-main .kr-kuku-wheel-strip { min-width: 48px; }
 .kr-kuku-mouse-circle {
   pointer-events: auto;
   width: 48px;
@@ -2187,10 +2233,10 @@ canvas[data-crisp-webkit="1"] {
   /* Compact Landscape Adaptation so ZERO controls clip on 360–430px short mobile viewports */
   .kr-stage-main.kr-landscape-mode .kr-kuku-edge-zones {
     top: 56%;
-    gap: 6px;
+    gap: 8px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-edge-pill {
-    height: 32px;
+    height: 48px;
     min-width: 50px;
     font-size: 10.5px;
     padding: 0 8px;
