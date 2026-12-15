@@ -1012,10 +1012,7 @@ canvas[data-crisp-webkit="1"] {
 }
 
 .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-viewport-wrap {
-  padding: var(--kr-stage-safe-top)
-    var(--kr-stage-safe-right)
-    0
-    var(--kr-stage-safe-left);
+  padding: 0;
   background: #000000;
   overflow: hidden;
 }
@@ -1112,10 +1109,7 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-shell.kr-mobile-immersive-stage .kr-stage-viewport-wrap {
-    padding: var(--kr-stage-safe-top)
-      var(--kr-stage-safe-right)
-      0
-      var(--kr-stage-safe-left);
+    padding: 0;
     background: #000000;
     overflow: hidden;
   }

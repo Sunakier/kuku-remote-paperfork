@@ -231,6 +231,9 @@ fn write_private_json_atomic<T: Serialize + ?Sized>(
     filename: &str,
     value: &T,
 ) -> Result<(), String> {
+    if crate::portable::is_read_only_portable() {
+        return Ok(());
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -433,6 +436,7 @@ fn self_hosted_peer_to_mesh_summary(
         krp_port: p.krp_port,
         lan_addrs: p.lan_addrs,
         wan_addrs: p.wan_addrs,
+        wol_enabled: false,
         wol_macs: Vec::new(),
         wol_broadcast_addrs: Vec::new(),
         requires_pin: p.requires_pin,
@@ -2622,6 +2626,9 @@ fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) ->
     }
     builder.build().unwrap_or_else(|_| {
         let mut fb = reqwest::Client::builder();
+        if bypass_proxy {
+            fb = fb.no_proxy();
+        }
         if let Ok(tls) = crate::ws::rustls_http_client_config() {
             fb = fb.tls_backend_preconfigured(tls);
         }
@@ -2660,8 +2667,11 @@ fn direct_http_client() -> reqwest::Client {
 }
 
 fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
-    let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
-        == crate::system_proxy::NetworkProxyMode::Custom;
+    let proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
+    if proxy_mode == crate::system_proxy::NetworkProxyMode::Direct {
+        return direct_http_client();
+    }
+    let is_custom_proxy = proxy_mode == crate::system_proxy::NetworkProxyMode::Custom;
     if !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
         direct_http_client()
     } else {
@@ -2689,6 +2699,9 @@ fn make_ota_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
     }
     builder.build().unwrap_or_else(|_| {
         let mut fb = reqwest::Client::builder();
+        if bypass_proxy {
+            fb = fb.no_proxy();
+        }
         if let Ok(tls) = crate::ws::rustls_http_client_config() {
             fb = fb.tls_backend_preconfigured(tls);
         }
@@ -2795,8 +2808,11 @@ impl CloudClient {
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
         Box::pin(async move {
-            let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
-                == crate::system_proxy::NetworkProxyMode::Custom;
+            let proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
+            if proxy_mode == crate::system_proxy::NetworkProxyMode::Direct {
+                return build_req(&self.direct_http).send().await;
+            }
+            let is_custom_proxy = proxy_mode == crate::system_proxy::NetworkProxyMode::Custom;
             if !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
                 return match build_req(&self.direct_http).send().await {
                     Ok(resp) => Ok(resp),
@@ -4771,10 +4787,11 @@ impl CloudClient {
         }
 
         let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
-        let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
-            == crate::system_proxy::NetworkProxyMode::Custom;
-        let prefer_direct =
-            !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed);
+        let proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
+        let is_direct_mode = proxy_mode == crate::system_proxy::NetworkProxyMode::Direct;
+        let is_custom_proxy = proxy_mode == crate::system_proxy::NetworkProxyMode::Custom;
+        let prefer_direct = is_direct_mode
+            || (!is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed));
         let primary_client = if prefer_direct {
             ota_direct_http_client()
         } else {
@@ -6949,6 +6966,7 @@ pub(crate) fn classify_peer_lan_locality(
     peer_wan_addrs: &[String],
 ) -> PeerLanLocality {
     let mut my_rfc1918_24: HashSet<[u8; 3]> = HashSet::new();
+    let mut my_campus_classes: HashSet<u8> = HashSet::new();
     let mut my_has_cgnat_overlay = false;
     let mut my_has_overlay_ula_fd7a = false;
     let mut my_ula_48: HashSet<[u16; 3]> = HashSet::new();
@@ -6974,6 +6992,9 @@ pub(crate) fn classify_peer_lan_locality(
                     my_has_cgnat_overlay = true;
                 } else if v4.is_private() && !(o[0] == 172 && o[1] == 19 && tun_active) {
                     my_rfc1918_24.insert([o[0], o[1], o[2]]);
+                    if let Some(c) = crate::discovery::rfc1918_campus_class_id(v4) {
+                        my_campus_classes.insert(c);
+                    }
                 } else if crate::portmap::is_routable_wan_ipv4(v4) && !my_wan_v4s.contains(&v4) {
                     my_wan_v4s.push(v4);
                 }
@@ -6997,6 +7018,7 @@ pub(crate) fn classify_peer_lan_locality(
     let mut peer_wan_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
     let mut peer_has_rfc1918 = false;
     let mut has_same_rfc1918_24 = false;
+    let mut has_same_campus_rfc1918 = false;
     let mut peer_has_cgnat_overlay = false;
     let mut peer_has_shared_ula = false;
     let mut has_same_global_v6_64 = false;
@@ -7024,6 +7046,11 @@ pub(crate) fn classify_peer_lan_locality(
                     peer_has_rfc1918 = true;
                     if my_rfc1918_24.contains(&[o[0], o[1], o[2]]) {
                         has_same_rfc1918_24 = true;
+                    } else if let Some(c) = crate::discovery::rfc1918_campus_class_id(v4)
+                        && my_campus_classes.contains(&c)
+                        && crate::discovery::find_local_virtual_nic_bind_v4(v4).is_none()
+                    {
+                        has_same_campus_rfc1918 = true;
                     }
                 } else if crate::portmap::is_routable_wan_ipv4(v4) && !peer_wan_v4s.contains(&v4) {
                     peer_wan_v4s.push(v4);
@@ -7075,7 +7102,7 @@ pub(crate) fn classify_peer_lan_locality(
             PeerLanLocality::DifferentWan
         };
     }
-    if has_same_rfc1918_24 {
+    if has_same_rfc1918_24 || (!both_have_wan_v4 && has_same_campus_rfc1918) {
         PeerLanLocality::SameLan
     } else if shared_overlay {
         PeerLanLocality::OverlayMesh
@@ -7261,6 +7288,7 @@ struct SmartConnectDirectPartition {
     lan_only_direct: Vec<String>,
     wan_direct: Vec<String>,
     has_same_subnet_v4: bool,
+    has_routed_campus_v4: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7331,7 +7359,7 @@ fn partition_smart_connect_direct_candidates(
     // Cap SLAAC temporary privacy IPv6 addresses to at most 2 per /64 prefix so older hosts that
     // uploaded 8+ temporary IPv6 addresses never trigger multi-socket pre-auth exhaustion.
     initial_direct = crate::discovery::cap_ipv6_addrs_per_64_prefix(initial_direct, 2);
-    // Order candidates: genuine same-LAN IPv4 -> same-/64 Global IPv6 -> Global/ULA IPv6 & CGNAT -> router-mapped/punched `udp://` -> public WAN TCP IPv4
+    // Order candidates: genuine same-LAN IPv4 -> same-/64 Global IPv6 -> routed campus RFC1918 -> Global/ULA IPv6 & CGNAT -> router-mapped/punched `udp://` -> public WAN TCP IPv4
     initial_direct.sort_by_key(|a| {
         let stripped = a.strip_prefix("udp://").unwrap_or(a.as_str());
         let is_udp_cand = a.starts_with("udp://");
@@ -7361,20 +7389,25 @@ fn partition_smart_connect_direct_candidates(
                 {
                     0u8
                 }
-                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 1u8,
+                std::net::IpAddr::V4(v4)
+                    if has_matching_routed_campus_rfc1918(v4, &my_lan_prefixes) =>
+                {
+                    1u8
+                }
+                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 2u8,
                 std::net::IpAddr::V6(v6)
                     if local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6) =>
                 {
-                    1u8
+                    2u8
                 }
                 std::net::IpAddr::V4(v4)
                     if !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) =>
                 {
-                    if is_udp_cand { 2u8 } else { 3u8 }
+                    if is_udp_cand { 3u8 } else { 4u8 }
                 }
-                _ => 4u8,
+                _ => 5u8,
             })
-            .unwrap_or(5u8)
+            .unwrap_or(6u8)
     });
 
     let mut lan_only_direct: Vec<String> = Vec::new();
@@ -7455,7 +7488,9 @@ fn partition_smart_connect_direct_candidates(
                                         lan_udp_direct.push(udp_lan);
                                     }
                                 }
-                                if port != fallback_port && (same_sub || has_virtual_route) {
+                                if port != fallback_port
+                                    && (same_sub || has_virtual_route || routed_campus)
+                                {
                                     let std_port_cand = std::net::SocketAddr::new(
                                         std::net::IpAddr::V4(v4),
                                         fallback_port,
@@ -7508,6 +7543,7 @@ fn partition_smart_connect_direct_candidates(
             lan_only_direct.push(u);
         }
     }
+    let has_routed_campus_v4 = !routed_campus_ips.is_empty();
     SmartConnectDirectPartition {
         my_lan_prefixes,
         my_global_v6_prefixes,
@@ -7516,6 +7552,7 @@ fn partition_smart_connect_direct_candidates(
         lan_only_direct,
         wan_direct,
         has_same_subnet_v4,
+        has_routed_campus_v4,
     }
 }
 
@@ -7633,6 +7670,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         lan_only_direct,
         wan_direct,
         has_same_subnet_v4,
+        has_routed_campus_v4,
     } = partition_smart_connect_direct_candidates(
         &my_local_addrs,
         &node.lan_addrs,
@@ -7838,7 +7876,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             let probe_timeout = if is_same_subnet_v4 {
                 lan_probe_timeout
             } else if is_routed_private_v4 {
-                lan_probe_timeout.min(Duration::from_millis(650))
+                lan_probe_timeout.min(Duration::from_millis(900))
             } else if is_udp_addr {
                 wan_probe_timeout.max(Duration::from_millis(2200))
             } else {
@@ -7923,6 +7961,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
         let initial_tier1_hold_ms = if has_same_subnet_v4 && !lan_only_direct.is_empty() {
             320u64
+        } else if has_routed_campus_v4 && !lan_only_direct.is_empty() {
+            150u64
         } else if lan_beacon_pending
             && has_local_lan_nic
             && locality != PeerLanLocality::DifferentWan
@@ -8585,26 +8625,31 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 0u8
                             }
                             std::net::IpAddr::V4(v4)
-                                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) =>
+                                if has_matching_routed_campus_rfc1918(v4, &my_prefixes_punch) =>
                             {
                                 1u8
                             }
+                            std::net::IpAddr::V4(v4)
+                                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) =>
+                            {
+                                2u8
+                            }
                             std::net::IpAddr::V6(_) => {
-                                if is_udp_a { 1u8 } else { 2u8 }
+                                if is_udp_a { 2u8 } else { 3u8 }
                             }
                             _ => {
                                 if is_punch_ready_udp && sa.port() != kuku_proto::DEFAULT_KRP_PORT {
-                                    2u8
-                                } else if is_punch_ready_udp {
                                     3u8
-                                } else if is_udp_a {
+                                } else if is_punch_ready_udp {
                                     4u8
-                                } else {
+                                } else if is_udp_a {
                                     5u8
+                                } else {
+                                    6u8
                                 }
                             }
                         })
-                        .unwrap_or(6u8)
+                        .unwrap_or(7u8)
                 });
                 let mut all_host_cands = extra.clone();
                 for w_cand in &wan_direct_for_punch {
@@ -9611,6 +9656,7 @@ impl CloudMeshHandle {
                 krp_port: 0,
                 lan_addrs: Vec::new(),
                 wan_addrs: Vec::new(),
+                wol_enabled: false,
                 wol_macs: Vec::new(),
                 wol_broadcast_addrs: Vec::new(),
                 requires_pin: requires_pin.unwrap_or(false),
@@ -9620,6 +9666,30 @@ impl CloudMeshHandle {
         };
         self.reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
         snapshot
+    }
+
+    /// Updates Wake-on-LAN registration parameters in-place and triggers an immediate
+    /// `RegisterDevice` refresh on the live signaling stream.
+    pub fn update_live_wol_registration(
+        &self,
+        wol_enabled: bool,
+        wol_macs: Vec<String>,
+        wol_broadcast_addrs: Vec<String>,
+    ) {
+        if let Ok(mut g) = self.registration_state.write() {
+            let norm_macs = kuku_proto::cloud::normalize_wol_mac_list(&wol_macs);
+            let active = wol_enabled && !norm_macs.is_empty();
+            g.wol_enabled = active;
+            if active {
+                g.wol_macs = norm_macs;
+                g.wol_broadcast_addrs =
+                    kuku_proto::cloud::normalize_wol_broadcast_addrs(&wol_broadcast_addrs);
+            } else {
+                g.wol_macs.clear();
+                g.wol_broadcast_addrs.clear();
+            }
+        }
+        self.reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// Triggers an immediate in-place `SignalEnvelope::RegisterDevice` frame on the live
@@ -9840,6 +9910,7 @@ fn spawn_cloud_mesh_agent_inner(
                         krp_port: 0,
                         lan_addrs: Vec::new(),
                         wan_addrs: initial_wan_addrs.clone(),
+                        wol_enabled: false,
                         wol_macs: Vec::new(),
                         wol_broadcast_addrs: Vec::new(),
                         requires_pin: false,
@@ -9896,13 +9967,30 @@ fn spawn_cloud_mesh_agent_inner(
                         reg_now.wan_addrs = wan_list;
                     }
                 }
-                let (wol_macs, wol_broadcast_addrs) =
-                    crate::discovery::collect_physical_wol_macs_and_broadcasts();
-                reg_now.wol_macs = wol_macs;
-                reg_now.wol_broadcast_addrs = wol_broadcast_addrs;
+                if let Some(ref b) = host_backend {
+                    let (wol_enabled, wol_macs_cfg, wol_bcasts_cfg) = b.wol_registration_config();
+                    if wol_enabled && !wol_macs_cfg.is_empty() {
+                        let (_, live_bcasts) =
+                            crate::discovery::collect_physical_wol_macs_and_broadcasts();
+                        let mut merged_bcasts = wol_bcasts_cfg;
+                        merged_bcasts.extend(live_bcasts);
+                        reg_now.wol_enabled = true;
+                        reg_now.wol_macs = kuku_proto::cloud::normalize_wol_mac_list(&wol_macs_cfg);
+                        reg_now.wol_broadcast_addrs =
+                            kuku_proto::cloud::normalize_wol_broadcast_addrs(&merged_bcasts);
+                    } else {
+                        reg_now.wol_enabled = false;
+                        reg_now.wol_macs = Vec::new();
+                        reg_now.wol_broadcast_addrs = Vec::new();
+                    }
+                } else if !reg_now.wol_enabled {
+                    reg_now.wol_macs.clear();
+                    reg_now.wol_broadcast_addrs.clear();
+                }
                 if let Ok(mut rg) = registration_task.write() {
                     rg.lan_addrs = reg_now.lan_addrs.clone();
                     rg.wan_addrs = reg_now.wan_addrs.clone();
+                    rg.wol_enabled = reg_now.wol_enabled;
                     rg.wol_macs = reg_now.wol_macs.clone();
                     rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                     rg.requires_pin = reg_now.requires_pin;
@@ -10667,16 +10755,38 @@ fn spawn_cloud_mesh_agent_inner(
                                 reg_now.targets = latest.targets.clone();
                                 reg_now.lan_addrs = latest.lan_addrs.clone();
                                 reg_now.wan_addrs = latest.wan_addrs.clone();
+                                reg_now.wol_enabled = latest.wol_enabled;
+                                reg_now.wol_macs = latest.wol_macs.clone();
+                                reg_now.wol_broadcast_addrs = latest.wol_broadcast_addrs.clone();
                             }
                             if let Some(ref b) = host_backend {
                                 reg_now.targets = b.list_targets();
                                 reg_now.requires_pin = b.requires_pin();
+                                let (wol_enabled, wol_macs_cfg, wol_bcasts_cfg) =
+                                    b.wol_registration_config();
+                                if wol_enabled && !wol_macs_cfg.is_empty() {
+                                    let (_, live_bcasts) =
+                                        crate::discovery::collect_physical_wol_macs_and_broadcasts();
+                                    let mut merged_bcasts = wol_bcasts_cfg;
+                                    merged_bcasts.extend(live_bcasts);
+                                    reg_now.wol_enabled = true;
+                                    reg_now.wol_macs =
+                                        kuku_proto::cloud::normalize_wol_mac_list(&wol_macs_cfg);
+                                    reg_now.wol_broadcast_addrs =
+                                        kuku_proto::cloud::normalize_wol_broadcast_addrs(
+                                            &merged_bcasts,
+                                        );
+                                } else {
+                                    reg_now.wol_enabled = false;
+                                    reg_now.wol_macs = Vec::new();
+                                    reg_now.wol_broadcast_addrs = Vec::new();
+                                }
+                            } else if !reg_now.wol_enabled {
+                                reg_now.wol_macs.clear();
+                                reg_now.wol_broadcast_addrs.clear();
                             }
-                            let (wol_macs, wol_broadcast_addrs) =
-                                crate::discovery::collect_physical_wol_macs_and_broadcasts();
-                            reg_now.wol_macs = wol_macs;
-                            reg_now.wol_broadcast_addrs = wol_broadcast_addrs;
                             if let Ok(mut rg) = registration_task.write() {
+                                rg.wol_enabled = reg_now.wol_enabled;
                                 rg.wol_macs = reg_now.wol_macs.clone();
                                 rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                             }
@@ -11137,6 +11247,7 @@ mod tests {
             krp_port: 9,
             lan_addrs: vec!["127.0.0.1:9".into()],
             wan_addrs: vec![],
+            wol_enabled: false,
             wol_macs: vec![],
             wol_broadcast_addrs: vec![],
             requires_pin: false,
@@ -11352,6 +11463,7 @@ mod tests {
             // Include one dead port AND the real local port -> P2P race picks real port
             lan_addrs: vec!["127.0.0.1:9".into(), format!("127.0.0.1:{bound_port}")],
             wan_addrs: vec![],
+            wol_enabled: false,
             wol_macs: vec![],
             wol_broadcast_addrs: vec![],
             requires_pin: true,
@@ -11537,6 +11649,7 @@ mod tests {
             krp_port: 17582,
             lan_addrs: vec!["192.168.1.10:17582".into()],
             wan_addrs: vec!["203.0.113.10:17582".into()],
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -12317,6 +12430,7 @@ mod tests {
                                     krp_port: registration.krp_port,
                                     lan_addrs: registration.lan_addrs.clone(),
                                     wan_addrs: registration.wan_addrs.clone(),
+                                    wol_enabled: registration.wol_enabled,
                                     wol_macs: registration.wol_macs.clone(),
                                     wol_broadcast_addrs: registration.wol_broadcast_addrs.clone(),
                                     requires_pin: registration.requires_pin,
@@ -12383,6 +12497,7 @@ mod tests {
             krp_port: 0,
             lan_addrs: vec![],
             wan_addrs: vec!["198.51.100.7:17580".into()],
+            wol_enabled: false,
             wol_macs: vec![],
             wol_broadcast_addrs: vec![],
             requires_pin: false,
@@ -12494,6 +12609,7 @@ mod tests {
                                         krp_port: registration.krp_port,
                                         lan_addrs: registration.lan_addrs,
                                         wan_addrs: registration.wan_addrs,
+                                        wol_enabled: registration.wol_enabled,
                                         wol_macs: registration.wol_macs,
                                         wol_broadcast_addrs: registration.wol_broadcast_addrs,
                                         requires_pin: registration.requires_pin,
@@ -12541,6 +12657,7 @@ mod tests {
             krp_port: 17582,
             lan_addrs: vec![],
             wan_addrs: vec![],
+            wol_enabled: false,
             wol_macs: vec![],
             wol_broadcast_addrs: vec![],
             requires_pin: false,
@@ -13190,6 +13307,7 @@ mod tests {
                 krp_port: 17581,
                 lan_addrs: Vec::new(),
                 wan_addrs: Vec::new(),
+                wol_enabled: false,
                 wol_macs: Vec::new(),
                 wol_broadcast_addrs: Vec::new(),
                 requires_pin: false,
@@ -13248,6 +13366,7 @@ mod tests {
                     krp_port: 17582,
                     lan_addrs: vec![],
                     wan_addrs: vec![],
+                    wol_enabled: false,
                     wol_macs: vec![],
                     wol_broadcast_addrs: vec![],
                     requires_pin: false,
@@ -13267,6 +13386,7 @@ mod tests {
                     krp_port: 17582,
                     lan_addrs: vec![],
                     wan_addrs: vec![],
+                    wol_enabled: false,
                     wol_macs: vec![],
                     wol_broadcast_addrs: vec![],
                     requires_pin: false,
@@ -13300,6 +13420,7 @@ mod tests {
                 krp_port: 0,
                 lan_addrs: vec![],
                 wan_addrs: vec![],
+                wol_enabled: false,
                 wol_macs: vec![],
                 wol_broadcast_addrs: vec![],
                 requires_pin: false,
@@ -13442,6 +13563,42 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cross_subnet_campus_10_0_to_10_1_ranks_ahead_of_cgnat_wan_and_classifies_same_lan() {
+        let my_local = vec!["10.0.12.5:0".to_owned()];
+        let peer_lan = vec![
+            "100.64.9.8:17582".to_owned(),
+            "10.1.34.56:17582".to_owned(),
+        ];
+        let peer_wan = vec!["198.51.100.10:17582".to_owned()];
+
+        assert_eq!(
+            classify_peer_lan_locality(&my_local, &[], &peer_lan, &peer_wan),
+            PeerLanLocality::SameLan,
+            "shared RFC1918 campus class without conflicting WAN IPv4 must classify as SameLan"
+        );
+
+        let part = partition_smart_connect_direct_candidates(
+            &my_local,
+            &peer_lan,
+            &peer_wan,
+            17580,
+            PeerLanLocality::SameLan,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(part.has_routed_campus_v4);
+        assert!(!part.has_same_subnet_v4);
+        assert_eq!(part.initial_direct[0], "10.1.34.56:17582");
+        assert_eq!(part.initial_direct[1], "100.64.9.8:17582");
+        assert!(part.lan_only_direct.contains(&"10.1.34.56:17582".to_owned()));
+        assert!(part.lan_only_direct.contains(&"10.1.34.56:17580".to_owned()));
+        assert!(part.lan_only_direct.contains(&"udp://10.1.34.56:17580".to_owned()));
+    }
+
     #[tokio::test]
     async fn silent_p2p_upgrade_rtt_quality_gate_and_force_relay_honored() {
         // SelfHostedRelay strict gate: allow within max(relay*1.15, relay+15ms), reject degraded P2P.
@@ -13557,6 +13714,7 @@ mod tests {
             krp_port: 17582,
             lan_addrs: vec![],
             wan_addrs: vec![],
+            wol_enabled: false,
             wol_macs: vec![],
             wol_broadcast_addrs: vec![],
             requires_pin: false,

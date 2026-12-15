@@ -1689,9 +1689,20 @@ impl LatestRemoteFrameStore {
 
 enum OutboundItem {
     Text(String),
+    /// Direct-link bulk `UploadPackageChunk` JSON request eligible for `Weak` (`0x7D`) or `None` (`0x7C`).
+    /// All other JSON RPCs use `Text`, which ALWAYS seals under `0x7F` Full AEAD.
+    BulkText(String),
     Binary(Vec<u8>),
     Pong(Vec<u8>),
     Close,
+}
+
+struct ActiveFileTransferGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for ActiveFileTransferGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Coalesces back-to-back queued `OP_INPUT_POINTER_MOUSE` move packets with identical mode (`relative`)
@@ -1861,7 +1872,7 @@ struct ClientRxArrivalStats {
     last_arrival: Option<Instant>,
     last_gap_ms: f64,
     jitter_ewma_ms: f64,
-    window_start: Instant,
+    active_window_ms: f64,
     window_bytes: usize,
     last_kbps_div8: u16,
 }
@@ -1872,9 +1883,38 @@ impl Default for ClientRxArrivalStats {
             last_arrival: None,
             last_gap_ms: 0.0,
             jitter_ewma_ms: 0.0,
-            window_start: Instant::now(),
+            active_window_ms: 0.0,
             window_bytes: 0,
             last_kbps_div8: 0,
+        }
+    }
+}
+
+impl ClientRxArrivalStats {
+    fn record(&mut self, byte_len: usize, now: Instant) {
+        if let Some(prev_at) = self.last_arrival {
+            let gap_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+            // Only measure inter-packet arrival jitter inside an active motion burst (`<= 75ms`).
+            // Larger gaps represent intentional 0 KB/s static-screen skips followed by mouse movement!
+            if gap_ms <= 75.0 && self.last_gap_ms > 0.0 && self.last_gap_ms <= 75.0 {
+                let diff = (gap_ms - self.last_gap_ms).abs();
+                self.jitter_ewma_ms = self.jitter_ewma_ms * 0.85 + diff * 0.15;
+            } else if gap_ms > 75.0 {
+                self.jitter_ewma_ms *= 0.85;
+            }
+            self.last_gap_ms = gap_ms;
+            // Accumulate bounded active inter-frame duration (`gap_ms.min(80.0)`) rather than idle
+            // wall-clock silence so static desktop pauses don't drag `ewma_goodput_bps` down!
+            self.active_window_ms += gap_ms.min(80.0);
+        }
+        self.last_arrival = Some(now);
+        self.window_bytes = self.window_bytes.saturating_add(byte_len);
+        let win_secs = self.active_window_ms / 1000.0;
+        if win_secs >= 0.45 {
+            let kbps = ((self.window_bytes as f64) * 8.0 / 1000.0) / win_secs;
+            self.last_kbps_div8 = ((kbps / 8.0).round().clamp(1.0, 65_535.0)) as u16;
+            self.active_window_ms = 0.0;
+            self.window_bytes = 0;
         }
     }
 }
@@ -2329,6 +2369,7 @@ pub struct KrpRemoteClient {
     has_active_multitouch: AtomicBool,
     has_active_mouse_buttons: AtomicBool,
     has_active_modifiers: AtomicBool,
+    active_file_transfers: std::sync::atomic::AtomicUsize,
 }
 
 const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 = 30_000;
@@ -2436,6 +2477,22 @@ fn is_udp_video_demoted_at(demoted_until_ms: u64, now_ms: u64) -> bool {
 #[inline]
 fn should_skip_udp_rebind(demoted_until_ms: u64, now_ms: u64) -> bool {
     demoted_until_ms == u64::MAX || now_ms < demoted_until_ms
+}
+
+#[inline]
+fn should_attach_udp_loss_hint_for_keyframe(
+    udp_active: bool,
+    demoted_until_ms: u64,
+    act_ms: u64,
+    baseline_ms: u64,
+    last_v_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !udp_active || should_skip_udp_rebind(demoted_until_ms, now_ms) {
+        return false;
+    }
+    (act_ms > 0 && last_v_ms < baseline_ms && now_ms.saturating_sub(baseline_ms) >= 250)
+        || (last_v_ms > 0 && now_ms.saturating_sub(last_v_ms) >= 1_500)
 }
 
 impl KrpRemoteClient {
@@ -3416,6 +3473,8 @@ impl KrpRemoteClient {
             ping_interval.tick().await;
             let mut stashed_high: Option<OutboundItem> = None;
             let mut last_pointer_state = None;
+            let mut weak_head_buf = [0u8; crate::e2ee::WEAK_SPLIT_HEAD_BUF_LEN];
+            let mut sealed_scratch = Vec::with_capacity(4096);
             loop {
                 let next_item = if let Some(item) = stashed_high.take() {
                     Some(item)
@@ -3479,16 +3538,53 @@ impl KrpRemoteClient {
                     let res = match item {
                         OutboundItem::Text(s) => {
                             if let Some(ref mut cipher) = e2ee_tx {
-                                let sealed_res = if !cipher.is_relay_locked()
-                                    && crate::e2ee::is_direct_bulk_file_chunk_json(&s)
-                                {
-                                    cipher.seal_bulk(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes())
-                                } else {
-                                    cipher.seal(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes())
-                                };
-                                match sealed_res {
-                                    Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, true).await,
+                                match cipher.seal_into(
+                                    crate::e2ee::E2EE_INNER_TEXT,
+                                    s.as_bytes(),
+                                    &mut sealed_scratch,
+                                ) {
+                                    Ok(()) => {
+                                        write_ws_frame(&mut writer, 0x2, &sealed_scratch, true).await
+                                    }
                                     Err(_) => break,
+                                }
+                            } else {
+                                write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
+                            }
+                        }
+                        OutboundItem::BulkText(s) => {
+                            if let Some(ref mut cipher) = e2ee_tx {
+                                if !cipher.is_relay_locked() {
+                                    match cipher.seal_bulk_split(
+                                        crate::e2ee::E2EE_INNER_TEXT,
+                                        s.as_bytes(),
+                                        &mut weak_head_buf,
+                                        &mut sealed_scratch,
+                                    ) {
+                                        Ok((head, tail)) => {
+                                            crate::ws::write_ws_frame_split(
+                                                &mut writer,
+                                                0x2,
+                                                head,
+                                                tail,
+                                                true,
+                                            )
+                                            .await
+                                        }
+                                        Err(_) => break,
+                                    }
+                                } else {
+                                    match cipher.seal_into(
+                                        crate::e2ee::E2EE_INNER_TEXT,
+                                        s.as_bytes(),
+                                        &mut sealed_scratch,
+                                    ) {
+                                        Ok(()) => {
+                                            write_ws_frame(&mut writer, 0x2, &sealed_scratch, true)
+                                                .await
+                                        }
+                                        Err(_) => break,
+                                    }
                                 }
                             } else {
                                 write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
@@ -3496,8 +3592,14 @@ impl KrpRemoteClient {
                         }
                         OutboundItem::Binary(b) => {
                             if let Some(ref mut cipher) = e2ee_tx {
-                                match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &b) {
-                                    Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, true).await,
+                                match cipher.seal_into(
+                                    crate::e2ee::E2EE_INNER_BINARY,
+                                    &b,
+                                    &mut sealed_scratch,
+                                ) {
+                                    Ok(()) => {
+                                        write_ws_frame(&mut writer, 0x2, &sealed_scratch, true).await
+                                    }
                                     Err(_) => break,
                                 }
                             } else {
@@ -3703,6 +3805,7 @@ impl KrpRemoteClient {
             has_active_multitouch: AtomicBool::new(false),
             has_active_mouse_buttons: AtomicBool::new(false),
             has_active_modifiers: AtomicBool::new(false),
+            active_file_transfers: std::sync::atomic::AtomicUsize::new(0),
         });
 
         if let Some(ref udp_ep) = udp_fast_tx {
@@ -3911,6 +4014,7 @@ impl KrpRemoteClient {
                     }
                 }
                 let mut unactivated_ticks = 0u32;
+                let mut logged_lan_udp_inactive = false;
                 let mut ticker = tokio::time::interval(Duration::from_millis(1600));
                 ticker.tick().await;
                 loop {
@@ -3961,6 +4065,22 @@ impl KrpRemoteClient {
                                 unactivated_ticks = 0;
                             } else {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
+                                if !logged_lan_udp_inactive
+                                    && !cli_probe.via_relay
+                                    && cli_probe.is_lan_endpoint
+                                {
+                                    logged_lan_udp_inactive = true;
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.udp",
+                                        &format!(
+                                            "direct LAN KRP-UDP failed to activate after initial probe burst + fallback window (peer={}, phys_bind={}, initial_allowed={}); staying on TCP",
+                                            ep_probe.peer_addr,
+                                            udp_used_physical_bind,
+                                            udp_initial_allowed,
+                                        ),
+                                    );
+                                }
                                 // Silently retry rebinding onto fresh physical/virtual NIC routes every ~6.4s
                                 // when KRP-UDP has not yet activated — and DO NOT rebind or spam probes
                                 // while UDP video is demoted (or permanently once `round >= 2`).
@@ -4037,46 +4157,50 @@ impl KrpRemoteClient {
                     {
                         return;
                     }
-                    let Some((kind, plain)) =
-                        crate::udp_fast::open_host_datagram_in_place(&ep_rx.cipher, pkt)
+                    let Some((kind, plain, is_authenticated_udp)) =
+                        crate::udp_fast::open_host_datagram_in_place_with_auth(&ep_rx.cipher, pkt)
                     else {
                         return;
                     };
                     if let Some(ref m) = ep_rx.relay_meter {
                         m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    *last_udp_rx = Instant::now();
                     let cur_mono_ms = session_started_at.elapsed().as_millis().max(1) as u64;
-                    let demoted_until = cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
-                    let newly_activated = if demoted_until < u64::MAX && cur_mono_ms >= demoted_until {
-                        !cli_udp.udp_active.swap(true, Ordering::Relaxed)
-                    } else {
-                        false
-                    };
-                    if newly_activated {
-                        cli_udp
-                            .udp_activated_at_ms
-                            .store(cur_mono_ms, Ordering::Relaxed);
-                        cli_udp.tcp_frames_at_udp_act.store(
-                            cli_udp.tcp_video_frames_rx.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        cli_udp.set_all_stores_striped_tcp_mode(false);
-                        let confirm_ms = cur_mono_ms;
-                        if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
-                            &ep_rx.cipher,
-                            confirm_ms,
-                            true,
-                        )
-                            && ep_rx.try_send_dgram(cur_sock, &confirm_pkt).is_ok()
-                            && let Some(ref m) = ep_rx.relay_meter
-                        {
-                            m.tx_bytes
-                                .fetch_add(confirm_pkt.len() as u64, Ordering::Relaxed);
+                    let demoted_until =
+                        cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                    if is_authenticated_udp {
+                        *last_udp_rx = Instant::now();
+                        let newly_activated =
+                            if demoted_until < u64::MAX && cur_mono_ms >= demoted_until {
+                                !cli_udp.udp_active.swap(true, Ordering::Relaxed)
+                            } else {
+                                false
+                            };
+                        if newly_activated {
+                            cli_udp
+                                .udp_activated_at_ms
+                                .store(cur_mono_ms, Ordering::Relaxed);
+                            cli_udp.tcp_frames_at_udp_act.store(
+                                cli_udp.tcp_video_frames_rx.load(Ordering::Relaxed),
+                                Ordering::Relaxed,
+                            );
+                            cli_udp.set_all_stores_striped_tcp_mode(false);
+                            let confirm_ms = cur_mono_ms;
+                            if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
+                                &ep_rx.cipher,
+                                confirm_ms,
+                                true,
+                            )
+                                && ep_rx.try_send_dgram(cur_sock, &confirm_pkt).is_ok()
+                                && let Some(ref m) = ep_rx.relay_meter
+                            {
+                                m.tx_bytes
+                                    .fetch_add(confirm_pkt.len() as u64, Ordering::Relaxed);
+                            }
                         }
-                    }
-                    if cli_udp.udp_active.load(Ordering::Relaxed) {
-                        last_rx_udp.store(cur_mono_ms, Ordering::Relaxed);
+                        if cli_udp.udp_active.load(Ordering::Relaxed) {
+                            last_rx_udp.store(cur_mono_ms, Ordering::Relaxed);
+                        }
                     }
                     match kind {
                         crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
@@ -4422,8 +4546,15 @@ impl KrpRemoteClient {
                         }
                     };
                     last_rx_r.store(session_started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    enum ClientInboundDecrypted<'a> {
+                        Binary(&'a [u8]),
+                        Text(&'a str),
+                    }
+                    let mut sealed_backing: Vec<u8>;
+                    let plain_bin_backing: Vec<u8>;
+                    let plain_text_backing: String;
                     let mut frame_is_full_aead = true;
-                    let ws_frame = match raw_ws_frame {
+                    let ws_payload = match raw_ws_frame {
                         WsFrame::Close(_) => {
                             client_reader.connected.store(false, Ordering::SeqCst);
                             let _ = client_reader.close_local_port_forward(None);
@@ -4439,12 +4570,16 @@ impl KrpRemoteClient {
                             continue;
                         }
                         WsFrame::Pong(payload) => {
-                            if !client_reader.via_relay
-                                && !client_reader.udp_active.load(Ordering::Relaxed)
-                                && let Some(rtt_ms) = decode_ws_pong_rtt_ms(
-                                    &payload,
-                                    session_started_at.elapsed().as_millis() as u64,
-                                )
+                            let now_ms = session_started_at.elapsed().as_millis() as u64;
+                            let demoted_until_ms = client_reader
+                                .udp_video_demoted_until_ms
+                                .load(Ordering::Relaxed);
+                            let udp_inactive_or_demoted =
+                                !client_reader.udp_active.load(Ordering::Relaxed)
+                                    || (client_reader.via_relay
+                                        && should_skip_udp_rebind(demoted_until_ms, now_ms));
+                            if udp_inactive_or_demoted
+                                && let Some(rtt_ms) = decode_ws_pong_rtt_ms(&payload, now_ms)
                             {
                                 client_reader.live_rtt_ms.store(rtt_ms, Ordering::Relaxed);
                             }
@@ -4462,8 +4597,9 @@ impl KrpRemoteClient {
                                     let _ = dead_tx_r.send(true);
                                     return;
                                 };
+                                sealed_backing = sealed;
                                 let Ok((inner_op, plain, is_full_aead)) =
-                                    cipher.open_with_auth_tier(&sealed)
+                                    cipher.open_in_place_with_auth_tier(&mut sealed_backing)
                                 else {
                                     client_reader.connected.store(false, Ordering::SeqCst);
                                     let _ = client_reader.close_local_port_forward(None);
@@ -4476,23 +4612,56 @@ impl KrpRemoteClient {
                                 };
                                 frame_is_full_aead = is_full_aead;
                                 match inner_op {
-                                    crate::e2ee::E2EE_INNER_TEXT => match String::from_utf8(plain) {
-                                        Ok(s) => WsFrame::Text(s),
-                                        Err(_) => continue,
+                                    crate::e2ee::E2EE_INNER_TEXT => match std::str::from_utf8(plain) {
+                                        Ok(s) => ClientInboundDecrypted::Text(s),
+                                        Err(_) => {
+                                            if !is_full_aead {
+                                                client_reader.connected.store(false, Ordering::SeqCst);
+                                                let _ = client_reader.close_local_port_forward(None);
+                                                client_reader.abort_all_tunnel_streams();
+                                                if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                                    q.clear();
+                                                }
+                                                let _ = dead_tx_r.send(true);
+                                                return;
+                                            }
+                                            continue;
+                                        }
                                     },
-                                    crate::e2ee::E2EE_INNER_BINARY => WsFrame::Binary(plain),
-                                    _ => continue,
+                                    crate::e2ee::E2EE_INNER_BINARY => ClientInboundDecrypted::Binary(plain),
+                                    _ => {
+                                        if !is_full_aead {
+                                            client_reader.connected.store(false, Ordering::SeqCst);
+                                            let _ = client_reader.close_local_port_forward(None);
+                                            client_reader.abort_all_tunnel_streams();
+                                            if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                                q.clear();
+                                            }
+                                            let _ = dead_tx_r.send(true);
+                                            return;
+                                        }
+                                        continue;
+                                    }
                                 }
                             } else {
-                                other
+                                match other {
+                                    WsFrame::Binary(b) => {
+                                        plain_bin_backing = b;
+                                        ClientInboundDecrypted::Binary(&plain_bin_backing)
+                                    }
+                                    WsFrame::Text(t) => {
+                                        plain_text_backing = t;
+                                        ClientInboundDecrypted::Text(&plain_text_backing)
+                                    }
+                                    _ => continue,
+                                }
                             }
                         }
                     };
-                    match ws_frame {
-                        WsFrame::Close(_) | WsFrame::Ping(_) => {}
-                        WsFrame::Binary(bin) => {
+                    match ws_payload {
+                        ClientInboundDecrypted::Binary(bin) => {
                             if bin.first() == Some(&OP_CURSOR_SHAPE_SYNC) {
-                                if let Ok(cur) = CursorShapeSync::decode(&bin) {
+                                if let Ok(cur) = CursorShapeSync::decode(bin) {
                                     let mut changed = false;
                                     if let Ok(mut g) = client_reader.latest_cursor.write()
                                         && *g != cur
@@ -4515,13 +4684,33 @@ impl KrpRemoteClient {
                                     }
                                 }
                             } else if bin.first() == Some(&OP_INPUT_ACK) {
-                                if let Ok(ack) = InputAckPacket::decode(&bin)
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok(ack) = InputAckPacket::decode(bin)
                                     && let Ok(mut g) = client_reader.last_input_ack.write() {
                                         let next_gen = g.map(|(n, _)| n + 1).unwrap_or(1);
                                         *g = Some((next_gen, ack));
                                     }
                             } else if bin.first() == Some(&OP_TERM_DATA) {
-                                if let Ok((term_num, stream_offset, raw)) = decode_term_data(&bin) {
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok((term_num, stream_offset, raw)) = decode_term_data(bin) {
                                     if let Ok(mut map) = client_reader.term_rx_buffers.lock() {
                                         let q = map.entry(term_num).or_default();
                                         if q.len() >= 1024 {
@@ -4534,39 +4723,7 @@ impl KrpRemoteClient {
                                         .send_modify(|v| *v = v.wrapping_add(1));
                                 }
                             } else if bin.first() == Some(&OP_TUNNEL_DATA) {
-                                if let Ok((stream_id, raw)) = decode_tunnel_data(&bin) {
-                                    client_reader.handle_inbound_tunnel_data(stream_id, raw);
-                                }
-                            } else if bin.first() == Some(&OP_TUNNEL_ACK) {
-                                if let Ok(ack) = TunnelAckPacket::decode(&bin) {
-                                    client_reader.handle_inbound_tunnel_ack(ack);
-                                }
-                            } else if bin.first() == Some(&OP_TUNNEL_CLOSE) {
-                                if let Ok(close_pkt) = TunnelClosePacket::decode(&bin) {
-                                    client_reader.handle_inbound_tunnel_close(close_pkt);
-                                }
-                            } else if bin.first() == Some(&OP_QOS_TELEMETRY) {
-                                if let Ok(telem) = QosPipelineTelemetry::decode(&bin)
-                                    && let Ok(mut g) = client_reader.latest_qos_telemetry.write() {
-                                        *g = telem;
-                                    }
-                            } else if bin.first() == Some(&OP_AUDIO_FRAME) {
-                                ingest_inbound_audio_packet(&client_reader, &bin);
-                            } else if bin.first() == Some(&OP_VIDEO_FRAME) {
-                                client_reader
-                                    .tcp_video_frames_rx
-                                    .fetch_add(1, Ordering::Relaxed);
-                                ingest_inbound_video_packet(&client_reader, &bin);
-                            }
-                        }
-                        WsFrame::Text(txt) => {
-                            let resp_id = serde_json::from_str::<serde_json::Value>(&txt)
-                                .ok()
-                                .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
-                            if let Ok(msg) = serde_json::from_str::<KrpRpcMessage>(&txt) {
-                                if !frame_is_full_aead
-                                    && !matches!(msg, KrpRpcMessage::DownloadChunk { .. })
-                                {
+                                if !frame_is_full_aead {
                                     client_reader.connected.store(false, Ordering::SeqCst);
                                     let _ = client_reader.close_local_port_forward(None);
                                     client_reader.abort_all_tunnel_streams();
@@ -4576,6 +4733,117 @@ impl KrpRemoteClient {
                                     let _ = dead_tx_r.send(true);
                                     return;
                                 }
+                                if let Ok((stream_id, raw)) = decode_tunnel_data(bin) {
+                                    client_reader.handle_inbound_tunnel_data(stream_id, raw);
+                                }
+                            } else if bin.first() == Some(&OP_TUNNEL_ACK) {
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok(ack) = TunnelAckPacket::decode(bin) {
+                                    client_reader.handle_inbound_tunnel_ack(ack);
+                                }
+                            } else if bin.first() == Some(&OP_TUNNEL_CLOSE) {
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok(close_pkt) = TunnelClosePacket::decode(bin) {
+                                    client_reader.handle_inbound_tunnel_close(close_pkt);
+                                }
+                            } else if bin.first() == Some(&OP_QOS_TELEMETRY) {
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok(telem) = QosPipelineTelemetry::decode(bin)
+                                    && let Ok(mut g) = client_reader.latest_qos_telemetry.write() {
+                                        *g = telem;
+                                    }
+                            } else if bin.first() == Some(&OP_AUDIO_FRAME) {
+                                ingest_inbound_audio_packet(&client_reader, bin);
+                            } else if bin.first() == Some(&OP_VIDEO_FRAME) {
+                                client_reader
+                                    .tcp_video_frames_rx
+                                    .fetch_add(1, Ordering::Relaxed);
+                                ingest_inbound_video_packet(&client_reader, bin);
+                            } else if !frame_is_full_aead {
+                                client_reader.connected.store(false, Ordering::SeqCst);
+                                let _ = client_reader.close_local_port_forward(None);
+                                client_reader.abort_all_tunnel_streams();
+                                if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                    q.clear();
+                                }
+                                let _ = dead_tx_r.send(true);
+                                return;
+                            }
+                        }
+                        ClientInboundDecrypted::Text(txt) => {
+                            let resp_id = serde_json::from_str::<serde_json::Value>(txt)
+                                .ok()
+                                .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
+                            match serde_json::from_str::<KrpRpcMessage>(txt) {
+                                Err(_) => {
+                                    if !frame_is_full_aead {
+                                        client_reader.connected.store(false, Ordering::SeqCst);
+                                        let _ = client_reader.close_local_port_forward(None);
+                                        client_reader.abort_all_tunnel_streams();
+                                        if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                            q.clear();
+                                        }
+                                        let _ = dead_tx_r.send(true);
+                                        return;
+                                    }
+                                    let probe = kuku_proto::inspect_unrecognized_tagged_json(txt);
+                                    let id_opt = probe.as_ref().and_then(|p| p.req_id).or(resp_id);
+                                    if let Some(id) = id_opt
+                                        && let Ok(mut q) = client_reader.rpc_waiters.lock()
+                                        && let Some(waiter) = q.remove(&id)
+                                    {
+                                        let tag = probe
+                                            .as_ref()
+                                            .map(|p| p.tag.as_str())
+                                            .unwrap_or("unknown");
+                                        let _ = waiter.send(KrpRpcMessage::Error {
+                                            code: "unsupported_rpc_event".into(),
+                                            message: format!(
+                                                "peer returned unrecognized KRP event '{tag}'"
+                                            ),
+                                        });
+                                    }
+                                }
+                                Ok(msg) => {
+                                    if !frame_is_full_aead
+                                        && !matches!(msg, KrpRpcMessage::DownloadChunk { .. })
+                                    {
+                                        client_reader.connected.store(false, Ordering::SeqCst);
+                                        let _ = client_reader.close_local_port_forward(None);
+                                        client_reader.abort_all_tunnel_streams();
+                                        if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                            q.clear();
+                                        }
+                                        let _ = dead_tx_r.send(true);
+                                        return;
+                                    }
                                 if let KrpRpcMessage::SessionKicked {
                                     reason_code,
                                     message,
@@ -4785,27 +5053,9 @@ impl KrpRemoteClient {
                                             let _ = waiter.send(msg);
                                         }
                                     }
-                            } else {
-                                let probe = kuku_proto::inspect_unrecognized_tagged_json(&txt);
-                                let id_opt = probe.as_ref().and_then(|p| p.req_id).or(resp_id);
-                                if let Some(id) = id_opt
-                                    && let Ok(mut q) = client_reader.rpc_waiters.lock()
-                                    && let Some(waiter) = q.remove(&id)
-                                {
-                                    let tag = probe
-                                        .as_ref()
-                                        .map(|p| p.tag.as_str())
-                                        .unwrap_or("unknown");
-                                    let _ = waiter.send(KrpRpcMessage::Error {
-                                        code: "unsupported_rpc_event".into(),
-                                        message: format!(
-                                            "peer returned unrecognized KRP event '{tag}'"
-                                        ),
-                                    });
                                 }
                             }
                         }
-                        WsFrame::Pong(_) => {}
                     }
                 }
 
@@ -5168,27 +5418,7 @@ impl KrpRemoteClient {
         let Ok(mut stats) = self.rx_arrival_stats.lock() else {
             return;
         };
-        if let Some(prev_at) = stats.last_arrival {
-            let gap_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
-            // Only measure inter-packet arrival jitter inside an active motion burst (`<= 75ms`).
-            // Larger gaps represent intentional 0 KB/s static-screen skips followed by mouse movement!
-            if gap_ms <= 75.0 && stats.last_gap_ms > 0.0 && stats.last_gap_ms <= 75.0 {
-                let diff = (gap_ms - stats.last_gap_ms).abs();
-                stats.jitter_ewma_ms = stats.jitter_ewma_ms * 0.85 + diff * 0.15;
-            } else if gap_ms > 75.0 {
-                stats.jitter_ewma_ms *= 0.85;
-            }
-            stats.last_gap_ms = gap_ms;
-        }
-        stats.last_arrival = Some(now);
-        stats.window_bytes = stats.window_bytes.saturating_add(byte_len);
-        let win_secs = now.saturating_duration_since(stats.window_start).as_secs_f64();
-        if win_secs >= 0.45 {
-            let kbps = ((stats.window_bytes as f64) * 8.0 / 1000.0) / win_secs;
-            stats.last_kbps_div8 = ((kbps / 8.0).round().clamp(1.0, 65_535.0)) as u16;
-            stats.window_start = now;
-            stats.window_bytes = 0;
-        }
+        stats.record(byte_len, now);
     }
 
     pub fn cached_targets(&self) -> Vec<RemoteTargetSummary> {
@@ -5291,6 +5521,7 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".to_owned());
         }
+        let is_bulk_chunk = matches!(req, KrpRpcRequest::UploadPackageChunk { .. });
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut val = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
@@ -5305,7 +5536,12 @@ impl KrpRemoteClient {
                 .map_err(|_| "rpc_waiters poisoned".to_owned())?;
             q.insert(req_id, wait_tx);
         }
-        if self.tx.send(OutboundItem::Text(json)).is_err() {
+        let item = if is_bulk_chunk {
+            OutboundItem::BulkText(json)
+        } else {
+            OutboundItem::Text(json)
+        };
+        if self.tx.send(item).is_err() {
             if let Ok(mut q) = self.rpc_waiters.lock() {
                 q.remove(&req_id);
             }
@@ -5453,13 +5689,14 @@ impl KrpRemoteClient {
         let baseline_ms = act_ms.max(sub_ms);
         let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
         let demoted_ms = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
-        let flags = if (self.udp_active.load(Ordering::Relaxed)
-            && ((act_ms > 0
-                && last_v_ms < baseline_ms
-                && now_ms.saturating_sub(baseline_ms) >= 250)
-                || (last_v_ms > 0 && now_ms.saturating_sub(last_v_ms) >= 1_500)))
-            || demoted_ms > 0
-        {
+        let flags = if should_attach_udp_loss_hint_for_keyframe(
+            self.udp_active.load(Ordering::Relaxed),
+            demoted_ms,
+            act_ms,
+            baseline_ms,
+            last_v_ms,
+            now_ms,
+        ) {
             VIDEO_ACK_FLAG_UDP_LOSS_HINT
         } else {
             0
@@ -5816,6 +6053,8 @@ impl KrpRemoteClient {
         override_file_name: Option<&str>,
         mcp_origin: bool,
     ) -> Result<(Option<String>, String, bool), String> {
+        self.active_file_transfers.fetch_add(1, Ordering::Relaxed);
+        let _xfer_guard = ActiveFileTransferGuard(&self.active_file_transfers);
         let meta = fs::metadata(package_path)
             .map_err(|e| format!("unable to stat {}: {e}", package_path.display()))?;
         let total_bytes = meta.len();
@@ -5917,6 +6156,39 @@ impl KrpRemoteClient {
         }
         let _ = self.high_tx.send(OutboundItem::Close);
         let _ = self.dead_tx.send(true);
+    }
+
+    #[inline]
+    pub fn is_via_proxy(&self) -> bool {
+        self.peer.via_proxy
+    }
+
+    /// Returns `true` when closing/swapping this session would disrupt an interactive PTY shell,
+    /// an active TCP port-mapping stream, or an in-flight chunked file upload/download.
+    pub fn has_disruptive_live_workloads(&self) -> bool {
+        if self.active_file_transfers.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        if self
+            .term_rx_buffers
+            .lock()
+            .ok()
+            .is_some_and(|m| !m.is_empty())
+        {
+            return true;
+        }
+        if self.terminals.read().ok().is_some_and(|t| !t.is_empty()) {
+            return true;
+        }
+        if self
+            .tunnel_streams
+            .lock()
+            .ok()
+            .is_some_and(|m| !m.is_empty())
+        {
+            return true;
+        }
+        false
     }
 
     pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
@@ -7047,6 +7319,8 @@ impl KrpRemoteClient {
         mcp_origin: bool,
         mut on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<(String, u64), String> {
+        self.active_file_transfers.fetch_add(1, Ordering::Relaxed);
+        let _xfer_guard = ActiveFileTransferGuard(&self.active_file_transfers);
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let init_resp = self
             .call_rpc(
@@ -10529,5 +10803,52 @@ mod tests {
         assert!(should_skip_pre_first_frame_stall_tick(5_000, 4_000, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 5_100, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 4_000, 10, 10));
+    }
+
+    #[test]
+    fn udp_demoted_to_tcp_never_sets_udp_loss_hint_on_keyframe_and_arrival_ignores_idle_pauses() {
+        // 1. Demoted / inactive UDP must NEVER attach VIDEO_ACK_FLAG_UDP_LOSS_HINT
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            false, 0, 1_000, 1_000, 500, 3_000
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            false, 31_000, 1_000, 1_000, 500, 3_000
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            false, u64::MAX, 1_000, 1_000, 500, 50_000
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, 31_000, 1_000, 1_000, 500, 3_000
+        ));
+        assert!(!should_attach_udp_loss_hint_for_keyframe(
+            true, u64::MAX, 1_000, 1_000, 500, 50_000
+        ));
+
+        // Genuinely active non-demoted UDP with stalled video DOES attach loss hint
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 500, 1_300
+        ));
+        assert!(should_attach_udp_loss_hint_for_keyframe(
+            true, 0, 1_000, 1_000, 2_000, 3_600
+        ));
+
+        // 2. ClientRxArrivalStats accumulates bounded active inter-frame intervals (`gap_ms.min(80.0)`)
+        //    so a 10-second static desktop pause does not collapse goodput to ~200 kbps.
+        let mut stats = ClientRxArrivalStats::default();
+        let t0 = Instant::now();
+        let mut t = t0;
+        for _ in 0..20 {
+            stats.record(10_000, t); // 10 KB every 20ms = 4.0 Mbps active stream
+            t += Duration::from_millis(20);
+        }
+        // Pause for 10 seconds (static screen), then receive one more 10 KB frame
+        t += Duration::from_secs(10);
+        stats.record(10_000, t);
+        // Active duration was 19*20ms + 80ms = 460ms (>= 450ms); 210_000 bytes / 0.46s = ~3.65 Mbps!
+        let est_bps = u64::from(stats.last_kbps_div8) * 8 * 1000;
+        assert!(
+            est_bps >= 3_000_000,
+            "10s static pause must not drag rx goodput down to ~200 kbps (got {est_bps} bps)"
+        );
     }
 }

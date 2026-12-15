@@ -10,7 +10,200 @@ use std::time::{Duration, SystemTime};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::{is_sealed_secret_at_rest, open_secret_at_rest, seal_secret_at_rest, zeroize_bytes};
+use crate::{
+    is_sealed_secret_at_rest, open_secret_at_rest, seal_secret_at_rest, zeroize_bytes,
+    zeroize_string,
+};
+
+/// RAII wrapper around a fixed-size sensitive byte array that zeroizes on `Drop`.
+#[derive(Clone)]
+pub struct ZeroizingBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> ZeroizingBytes<N> {
+    pub fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    /// Transfers ownership of the inner array while zeroizing the wrapper buffer.
+    pub fn into_inner(mut self) -> [u8; N] {
+        let out = self.0;
+        zeroize_bytes(&mut self.0);
+        std::mem::forget(self);
+        out
+    }
+}
+
+impl<const N: usize> Default for ZeroizingBytes<N> {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl<const N: usize> std::ops::Deref for ZeroizingBytes<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for ZeroizingBytes<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> AsRef<[u8]> for ZeroizingBytes<N> {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const N: usize> AsMut<[u8]> for ZeroizingBytes<N> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for ZeroizingBytes<N> {
+    fn from(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<const N: usize> Drop for ZeroizingBytes<N> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl<const N: usize> std::fmt::Debug for ZeroizingBytes<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZeroizingBytes<{N}>([REDACTED])")
+    }
+}
+
+/// RAII wrapper around a `Vec<u8>` that zeroizes its contents and spare capacity on `Drop`.
+#[derive(Clone, Default)]
+pub struct ZeroizingVec(Vec<u8>);
+
+impl ZeroizingVec {
+    pub fn new(vec: Vec<u8>) -> Self {
+        Self(vec)
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    /// Transfers ownership of the inner `Vec<u8>` without zeroizing it.
+    pub fn into_inner(mut self) -> Vec<u8> {
+        let out = std::mem::take(&mut self.0);
+        std::mem::forget(self);
+        out
+    }
+}
+
+impl std::ops::Deref for ZeroizingVec {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingVec {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsMut<[u8]> for ZeroizingVec {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl From<Vec<u8>> for ZeroizingVec {
+    fn from(vec: Vec<u8>) -> Self {
+        Self(vec)
+    }
+}
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        zeroize_bytes(&mut self.0);
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for ZeroizingVec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZeroizingVec([REDACTED; {}])", self.0.len())
+    }
+}
+
+/// RAII wrapper around a `String` that zeroizes its contents on `Drop`.
+#[derive(Clone, Default)]
+pub struct ZeroizingString(String);
+
+impl ZeroizingString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn into_inner(mut self) -> String {
+        let out = std::mem::take(&mut self.0);
+        std::mem::forget(self);
+        out
+    }
+}
+
+impl std::ops::Deref for ZeroizingString {
+    type Target = String;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingString {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<str> for ZeroizingString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ZeroizingString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for ZeroizingString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZeroizingString([REDACTED; {}])", self.0.len())
+    }
+}
 
 const MASTER_KEY_FILE: &str = ".host_pin_master.key";
 const MIGRATE_LOCK_FILE: &str = ".migrate.lock";
@@ -128,6 +321,30 @@ pub struct SavedHostBookmark {
     pub security_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_identity_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_code: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Normalizes `bm.peer_code` when present, or backfills it deterministically from `bm.host_id`
+/// whenever `host_id` is a persistent device ID (not empty and not `"direct-*"` / `"peer-*"`).
+pub fn backfill_saved_host_bookmark_peer_code(bm: &mut SavedHostBookmark) {
+    if let Some(raw) = bm.peer_code.as_deref() {
+        let clean = kuku_proto::normalize_peer_code(raw);
+        if !clean.is_empty() {
+            bm.peer_code = Some(clean);
+            return;
+        }
+        bm.peer_code = None;
+    }
+    let hid = bm.host_id.trim();
+    if !hid.is_empty() && !hid.starts_with("direct-") && !hid.starts_with("peer-") {
+        let derived = kuku_proto::derive_peer_code(hid);
+        if !derived.is_empty() {
+            bm.peer_code = Some(derived);
+        }
+    }
 }
 
 /// Resolves the canonical `KuKu Remote` local data directory across macOS, Windows, and Linux,
@@ -145,7 +362,17 @@ pub fn mlock_bytes(buf: &[u8]) {
     unsafe {
         let _ = libc::mlock(buf.as_ptr().cast::<libc::c_void>(), buf.len());
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualLock(lp_address: *const std::ffi::c_void, dw_size: usize) -> i32;
+        }
+        unsafe {
+            let _ = VirtualLock(buf.as_ptr().cast::<std::ffi::c_void>(), buf.len());
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = buf;
     }
@@ -160,7 +387,17 @@ pub fn munlock_bytes(buf: &[u8]) {
     unsafe {
         let _ = libc::munlock(buf.as_ptr().cast::<libc::c_void>(), buf.len());
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualUnlock(lp_address: *const std::ffi::c_void, dw_size: usize) -> i32;
+        }
+        unsafe {
+            let _ = VirtualUnlock(buf.as_ptr().cast::<std::ffi::c_void>(), buf.len());
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = buf;
     }
@@ -223,15 +460,22 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     drop(file);
     set_owner_only_perms(&tmp_path);
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(path);
-        if let Err(e2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed to replace {}: {e} / {e2}", path.display()));
+    let backoffs_ms = [15u64, 30, 60];
+    let mut last_err = String::new();
+    for delay_ms in backoffs_ms {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                set_owner_only_perms(path);
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
         }
     }
-    set_owner_only_perms(path);
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("failed to replace {}: {last_err}", path.display()))
 }
 
 /// Writes UTF-8 JSON/text atomically to `path`.
@@ -271,6 +515,9 @@ fn try_read_existing_master_key(path: &Path) -> Option<[u8; 32]> {
 /// Loads `<data_dir>/.host_pin_master.key` or creates a fresh 32-byte key with `0600` permissions,
 /// serialized under `.migrate.lock` with a re-read check so concurrent processes never clobber it.
 pub fn load_or_create_master_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    if crate::portable::is_portable_mode() {
+        return Err("Portable mode forbids .host_pin_master.key".into());
+    }
     let _ = fs::create_dir_all(data_dir);
     let path = master_key_path(data_dir);
     if let Some(key) = try_read_existing_master_key(&path) {
@@ -281,13 +528,10 @@ pub fn load_or_create_master_key(data_dir: &Path) -> Result<[u8; 32], String> {
         if let Some(key) = try_read_existing_master_key(&path) {
             return Ok(key);
         }
-        let mut key = [0u8; 32];
-        rand::rng().fill_bytes(&mut key);
-        if let Err(e) = atomic_write_bytes(&path, &key) {
-            zeroize_bytes(&mut key);
-            return Err(e);
-        }
-        Ok(key)
+        let mut key = ZeroizingBytes::<32>::zeroed();
+        rand::rng().fill_bytes(&mut *key);
+        atomic_write_bytes(&path, key.as_ref())?;
+        Ok(key.into_inner())
     })
 }
 
@@ -331,11 +575,35 @@ impl Drop for MigrateLockGuard {
     }
 }
 
-/// Runs `f` while holding `<data_dir>/.migrate.lock` (stale locks older than 30s are cleared).
+#[cfg(unix)]
+fn is_unix_lock_pid_dead(lock_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Some(pid_str) = raw.lines().find_map(|l| l.trim().strip_prefix("pid=")) else {
+        return false;
+    };
+    let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Runs `f` while holding `<data_dir>/.migrate.lock` (stale locks from dead PIDs or older than 30s are cleared).
 pub fn with_migrate_lock<F, R>(data_dir: &Path, f: F) -> R
 where
     F: FnOnce() -> R,
 {
+    if crate::portable::is_read_only_portable() {
+        return f();
+    }
     let _ = fs::create_dir_all(data_dir);
     let lock_path = data_dir.join(MIGRATE_LOCK_FILE);
     let mut guard: Option<MigrateLockGuard> = None;
@@ -366,6 +634,11 @@ where
                 break;
             }
             Err(_) => {
+                #[cfg(unix)]
+                if is_unix_lock_pid_dead(&lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
                 if let Ok(meta) = fs::metadata(&lock_path)
                     && let Ok(modified) = meta.modified()
                     && SystemTime::now()
@@ -396,6 +669,7 @@ pub fn load_saved_host_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
         .unwrap_or_default();
     let mut needs_migration = false;
     for bm in &mut list {
+        backfill_saved_host_bookmark_peer_code(bm);
         if let Some(raw_pin) = bm.security_pin.as_deref() {
             let trimmed = raw_pin.trim();
             if trimmed.is_empty() {
@@ -423,32 +697,33 @@ pub fn load_saved_host_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
     if needs_migration {
         let snapshot = list.clone();
         with_migrate_lock(data_dir, || {
-            save_saved_host_bookmarks(data_dir, &snapshot);
+            let _ = save_saved_host_bookmarks(data_dir, &snapshot);
         });
     }
     list
 }
 
 /// Seals all non-empty PINs and writes `<data_dir>/hosts.json` atomically.
-pub fn save_saved_host_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
-    let sealed_list: Vec<SavedHostBookmark> = list
-        .iter()
-        .cloned()
-        .map(|mut bm| {
-            if let Some(raw_pin) = bm.security_pin.as_deref() {
-                let trimmed = raw_pin.trim();
-                if trimmed.is_empty() {
-                    bm.security_pin = None;
-                } else if let Ok(sealed) = seal_pin(data_dir, trimmed) {
-                    bm.security_pin = Some(sealed);
-                }
+/// Fails closed if sealing any PIN fails, never persisting cleartext `security_pin`.
+pub fn save_saved_host_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) -> Result<(), String> {
+    let mut sealed_list = Vec::with_capacity(list.len());
+    for bm in list {
+        let mut copy = bm.clone();
+        backfill_saved_host_bookmark_peer_code(&mut copy);
+        if let Some(raw_pin) = copy.security_pin.as_deref() {
+            let trimmed = raw_pin.trim();
+            if trimmed.is_empty() {
+                copy.security_pin = None;
+            } else {
+                let sealed = seal_pin(data_dir, trimmed)?;
+                copy.security_pin = Some(sealed);
             }
-            bm
-        })
-        .collect();
-    if let Ok(json) = serde_json::to_string_pretty(&sealed_list) {
-        let _ = atomic_write_string(&data_dir.join("hosts.json"), &json);
+        }
+        sealed_list.push(copy);
     }
+    let json = serde_json::to_string_pretty(&sealed_list)
+        .map_err(|e| format!("failed to serialize hosts.json: {e}"))?;
+    atomic_write_string(&data_dir.join("hosts.json"), &json)
 }
 
 /// Loads `<data_dir>/network_proxy.json`, transparently unsealing any AEAD-protected
@@ -567,6 +842,98 @@ mod network_proxy_vault_tests {
         let migrated_on_disk = fs::read_to_string(dir.join(NETWORK_PROXY_FILE)).unwrap();
         assert!(migrated_on_disk.contains("enc:v1:"));
         assert!(!migrated_on_disk.contains("Plain123"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zeroizing_wrappers_and_fail_closed_bookmarks_work() {
+        {
+            let mut b = ZeroizingBytes::new([0xAAu8; 16]);
+            assert_eq!(b.len(), 16);
+            assert_eq!(b[0], 0xAA);
+            b[1] = 0xBB;
+            assert_eq!(b.into_inner()[1], 0xBB);
+        }
+        let v = ZeroizingVec::new(vec![1, 2, 3, 4]);
+        assert_eq!(&*v, &[1, 2, 3, 4]);
+        let inner = v.into_inner();
+        assert_eq!(inner, vec![1, 2, 3, 4]);
+
+        let s = ZeroizingString::new("secret-pin".to_owned());
+        assert_eq!(&*s, "secret-pin");
+        drop(s);
+
+        // Fail closed: if `.host_pin_master.key` cannot be read/created (e.g. blocked by a directory),
+        // `save_saved_host_bookmarks` MUST return Err and MUST NOT write plaintext `security_pin`!
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-vault-failclosed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(dir.join(MASTER_KEY_FILE)).unwrap();
+        let res = save_saved_host_bookmarks(
+            &dir,
+            &[SavedHostBookmark {
+                host_id: "h1".into(),
+                host_name: "Host".into(),
+                addr: "127.0.0.1:17580".into(),
+                security_pin: Some("123456".into()),
+                host_identity_pubkey_hex: None,
+                ..Default::default()
+            }],
+        );
+        assert!(res.is_err());
+        assert!(!dir.join("hosts.json").exists());
+
+        #[cfg(unix)]
+        {
+            // Stale dead PID lock file must be cleared automatically
+            let lock_path = dir.join(MIGRATE_LOCK_FILE);
+            fs::write(&lock_path, "pid=99999999\n").unwrap();
+            let ran = with_migrate_lock(&dir, || 42usize);
+            assert_eq!(ran, 42);
+            assert!(!lock_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_host_bookmark_legacy_json_deserializes_and_backfills_peer_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-vault-bookmark-backfill-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_json = r#"[
+            {"host_id":"device-abc-123","host_name":"Studio Mac","addr":"10.0.1.5:17580"},
+            {"host_id":"direct-192.168.1.9:17580","host_name":"192.168.1.9:17580","addr":"192.168.1.9:17580"},
+            {"host_id":"peer-999888777","host_name":"Legacy Peer","addr":"peer:999888777"}
+        ]"#;
+        fs::write(dir.join("hosts.json"), legacy_json).unwrap();
+
+        let loaded = load_saved_host_bookmarks(&dir);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded[0].peer_code.as_deref(),
+            Some(kuku_proto::derive_peer_code("device-abc-123").as_str())
+        );
+        assert_eq!(loaded[0].updated_at_ms, 0);
+        assert_eq!(loaded[1].peer_code, None);
+        assert_eq!(loaded[2].peer_code, None);
+
+        let mut to_save = loaded.clone();
+        to_save[0].updated_at_ms = 1_770_000_000_123;
+        to_save[0].peer_code = None; // verify save_saved_host_bookmarks also backfills
+        save_saved_host_bookmarks(&dir, &to_save).unwrap();
+
+        let reloaded = load_saved_host_bookmarks(&dir);
+        assert_eq!(
+            reloaded[0].peer_code.as_deref(),
+            Some(kuku_proto::derive_peer_code("device-abc-123").as_str())
+        );
+        assert_eq!(reloaded[0].updated_at_ms, 1_770_000_000_123);
 
         let _ = fs::remove_dir_all(&dir);
     }

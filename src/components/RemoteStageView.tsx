@@ -66,6 +66,7 @@ import {
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import { DesktopStageBar } from "./DesktopStageBar";
+import { PanelErrorBoundary } from "./ErrorBoundary";
 import { StageMinimap } from "./StageMinimap";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter } from "./MobileControlCenter";
@@ -2783,10 +2784,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   const mobileMatchedPhysDims = (() => {
     if (typeof window === "undefined") {
-      return { physLong: 1920, physShort: 1080 };
+      return { physLong: 1920, physShort: 1080, largeUnrotated: false };
     }
     const winW = window.innerWidth || window.screen?.width || 800;
     const winH = window.innerHeight || window.screen?.height || 400;
+    if (Math.min(winW, winH) >= 540 && !isCssRotated) {
+      let physW = Math.max(800, Math.round(winW * realDpr) & ~1);
+      let physH = Math.max(600, Math.round(winH * realDpr) & ~1);
+      if (physW > 3840 || physH > 3840) {
+        const scale = Math.min(3840 / physW, 3840 / physH);
+        physW = Math.max(800, Math.round(physW * scale) & ~1);
+        physH = Math.max(600, Math.round(physH * scale) & ~1);
+      }
+      return { physLong: physW, physShort: physH, largeUnrotated: true };
+    }
     const rawLong = Math.round(Math.max(winW, winH) * realDpr) & ~1;
     const rawShort = Math.round(Math.min(winW, winH) * realDpr) & ~1;
     let physLong = Math.max(800, rawLong);
@@ -2796,7 +2807,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       physLong = Math.max(800, Math.round(physLong * scale) & ~1);
       physShort = Math.max(600, Math.round(physShort * scale) & ~1);
     }
-    return { physLong, physShort };
+    return { physLong, physShort, largeUnrotated: false };
   })();
   const mobileMatchedScreenLabel = `${mobileMatchedPhysDims.physLong}×${mobileMatchedPhysDims.physShort}`;
 
@@ -3052,17 +3063,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   const handleMatchMobileScreenResolution = async () => {
     if (!isDesktopTarget || !activeHost?.connected || !activeTarget) return;
-    const { physLong, physShort } = mobileMatchedPhysDims;
+    const { physLong, physShort, largeUnrotated } = mobileMatchedPhysDims;
     const macUseHiDpi =
       isMacTarget &&
       (hostSupportsHiDpiMap[activeDesktopTargetKey] !== false ||
         Boolean(activeTarget.capabilities.desktop?.is_virtual));
     const reqW = macUseHiDpi
       ? Math.min(3840, Math.max(800, Math.round(physLong / 2) & ~1))
-      : Math.min(4096, Math.max(800, physLong));
+      : Math.min(largeUnrotated ? 3840 : 4096, Math.max(800, physLong));
     const reqH = macUseHiDpi
-      ? Math.min(2400, Math.max(600, Math.round(physShort / 2) & ~1))
-      : Math.min(2560, Math.max(600, physShort));
+      ? Math.min(largeUnrotated ? 3840 : 2400, Math.max(600, Math.round(physShort / 2) & ~1))
+      : Math.min(largeUnrotated ? 3840 : 2560, Math.max(600, physShort));
     const reqHiDpi = macUseHiDpi ? true : null;
     handleRequestDisplayResolution({
       kind: "match_mobile",
@@ -3624,13 +3635,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       hasFirstFrame &&
                       (streamStale ||
                         effRtt >= 180 ||
-                        autoEquilibriumTier >= 3 ||
+                        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
                         pipelineDiag?.sessionState === "degraded")
                   );
                   const signalBars: 1 | 2 | 3 =
-                    !activeHost.connected || streamStale || effRtt >= 220 || autoEquilibriumTier >= 4
+                    !activeHost.connected ||
+                    streamStale ||
+                    effRtt > 150 ||
+                    (autoEquilibriumTier >= 4 &&
+                      (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
                       ? 1
-                      : isNetworkLagging || effRtt >= 95 || autoEquilibriumTier >= 2
+                      : effRtt >= 65 ||
+                        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
+                        pipelineDiag?.sessionState === "degraded"
                       ? 2
                       : 3;
                   const signalColor =
@@ -5886,47 +5903,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               {isMobile && (
                 <>
                   {/* Translucent KuKu Direct IME + 2-Page Swipable PC Keyboard Dock */}
-                  <MobileKeyboardDock
-                    t={t}
-                    open={mobileKeyboardOpen}
-                    isMacTarget={isMacTarget}
-                    cssRotated90={cssRotated90}
-                    isLandscape={isLandscapeStage}
-                    imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
-                    imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}
-                    pcKeyboardLayout={stagePrefs.mobilePcKeyboardLayout}
-                    onChangeImeShortcutBar={(mode, style) => {
-                      saveStageShortcutPreferences({
-                        mobileImeShortcutBarMode: mode,
-                        ...(style !== undefined ? { mobileImeShortcutBarStyle: style } : {}),
-                      });
-                    }}
-                    onChangePcKeyboardLayout={(layout) => {
-                      saveStageShortcutPreferences({
-                        mobilePcKeyboardLayout: layout,
-                      });
-                    }}
-                    keyboardInsetPx={keyboardInsetPx}
-                    softKeyboardVisible={softKeyboardVisible}
-                    stickyModifiers={stickyModifiers}
-                    onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
-                    onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
-                    onHoldHidKey={(usage, pressed, mods) => {
-                      if (onHoldVirtualHidKey) {
-                        onHoldVirtualHidKey(usage, pressed, mods);
-                      } else if (activeHost && !viewOnlyMode) {
-                        void remoteApi
-                          .sendRemoteHidKey(activeHost.host_id, usage, pressed, mods)
-                          .catch(() => {});
-                      }
-                    }}
-                    onDirectText={(txt) => onDirectText?.(txt)}
-                    onObstaclePxChange={setKeyboardObstaclePx}
-                    onClose={() => {
-                      setMobileKeyboardOpen(false);
-                      setKeyboardObstaclePx(0);
-                    }}
-                  />
+                  <PanelErrorBoundary>
+                    <MobileKeyboardDock
+                      t={t}
+                      open={mobileKeyboardOpen}
+                      isMacTarget={isMacTarget}
+                      cssRotated90={cssRotated90}
+                      isLandscape={isLandscapeStage}
+                      imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
+                      imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}
+                      pcKeyboardLayout={stagePrefs.mobilePcKeyboardLayout}
+                      onChangeImeShortcutBar={(mode, style) => {
+                        saveStageShortcutPreferences({
+                          mobileImeShortcutBarMode: mode,
+                          ...(style !== undefined ? { mobileImeShortcutBarStyle: style } : {}),
+                        });
+                      }}
+                      onChangePcKeyboardLayout={(layout) => {
+                        saveStageShortcutPreferences({
+                          mobilePcKeyboardLayout: layout,
+                        });
+                      }}
+                      keyboardInsetPx={keyboardInsetPx}
+                      softKeyboardVisible={softKeyboardVisible}
+                      stickyModifiers={stickyModifiers}
+                      onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
+                      onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
+                      onHoldHidKey={(usage, pressed, mods) => {
+                        if (onHoldVirtualHidKey) {
+                          onHoldVirtualHidKey(usage, pressed, mods);
+                        } else if (activeHost && !viewOnlyMode) {
+                          void remoteApi
+                            .sendRemoteHidKey(activeHost.host_id, usage, pressed, mods)
+                            .catch(() => {});
+                        }
+                      }}
+                      onDirectText={(txt) => onDirectText?.(txt)}
+                      onObstaclePxChange={setKeyboardObstaclePx}
+                      onClose={() => {
+                        setMobileKeyboardOpen(false);
+                        setKeyboardObstaclePx(0);
+                      }}
+                    />
+                  </PanelErrorBoundary>
 
                   {/* KuKu-Remote Frosted-Glass Bar (Bottom in Portrait, Collapsible Right Rail in Landscape) */}
                   {!mobileKeyboardOpen && (
@@ -6168,7 +6187,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     restoreSoundOnExit={restoreSoundOnExit}
                     onToggleRestoreSoundOnExit={() => onToggleRestoreSoundOnExit?.()}
                     blackoutEnabled={blackoutEnabled}
-                    onToggleBlackout={() => onToggleBlackout?.()}
+                    onToggleBlackout={onToggleBlackout}
                     lockHostOnExit={lockHostOnExit}
                     onToggleLockHostOnExit={() => onToggleLockHostOnExit?.()}
                     autoUnlockEnabled={autoUnlockEnabled}

@@ -474,21 +474,121 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
             .ok()
             .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
             .unwrap_or_default();
+        let prev_active_for_notice = st.active_version.clone();
         let clean_v = version.trim().trim_start_matches(['v', 'V']).to_owned();
+        let mut rolled_back_to: Option<String> = None;
         if !clean_v.is_empty() && !st.blacklisted_versions.iter().any(|b| b == &clean_v) {
             st.blacklisted_versions.push(clean_v.clone());
         }
         if st.active_version.as_deref() == Some(clean_v.as_str()) {
             rollback_state_locked(&mut st);
+            rolled_back_to = Some(
+                st.active_version
+                    .clone()
+                    .unwrap_or_else(kuku_proto::native_build_version),
+            );
         }
         let _ = save_hot_ui_state(&root, &st);
         kuku_proto::set_active_ota_ui_version(st.active_version.clone());
+        drop(_guard);
+        if let Some(restored_v) = rolled_back_to
+            && prev_active_for_notice.as_deref() == Some(clean_v.as_str())
+        {
+            crate::ota_rollback::record_auto_ui_rollback_notice(
+                data_dir,
+                &restored_v,
+                &clean_v,
+                reason,
+            );
+        }
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "ota.ui_rollback",
             &format!("rolled back broken hot_ui v{clean_v}: {reason}"),
         );
     }
+}
+
+#[cfg(not(any(
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+pub(crate) fn rollback_hot_ui_to_previous_or_factory(
+    data_dir: &Path,
+    expected_broken_ver: &str,
+) -> Result<String, String> {
+    let _guard = HOT_UI_LOCK.lock().ok();
+    let root = data_dir.join("hot_ui");
+    let state_path = root.join("state.json");
+    let mut st = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
+        .unwrap_or_default();
+    let clean_broken = expected_broken_ver.trim().trim_start_matches(['v', 'V']).to_owned();
+    if !clean_broken.is_empty() && !st.blacklisted_versions.iter().any(|b| b == &clean_broken) {
+        st.blacklisted_versions.push(clean_broken.clone());
+    }
+    if st.active_version.as_deref() == Some(clean_broken.as_str()) {
+        rollback_state_locked(&mut st);
+    }
+    save_hot_ui_state(&root, &st)?;
+    let restored = st
+        .active_version
+        .clone()
+        .unwrap_or_else(kuku_proto::native_build_version);
+    kuku_proto::set_active_ota_ui_version(st.active_version.clone());
+    prune_unused_hot_ui_dirs(
+        &root,
+        st.active_version.as_deref(),
+        st.previous_good_version.as_deref(),
+    );
+    Ok(restored)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn prune_hot_ui_newer_than(data_dir: &Path, max_ver: &str) {
+    let _guard = HOT_UI_LOCK.lock().ok();
+    let root = data_dir.join("hot_ui");
+    let state_path = root.join("state.json");
+    let mut st = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    if let Some(ref act) = st.active_version
+        && kuku_proto::is_newer_semver(act, max_ver)
+    {
+        st.active_version = None;
+        st.healthy_confirmed = false;
+        st.pending_boot_attempts = 0;
+        changed = true;
+    }
+    if let Some(ref prev) = st.previous_good_version
+        && kuku_proto::is_newer_semver(prev, max_ver)
+    {
+        st.previous_good_version = None;
+        changed = true;
+    }
+    if changed {
+        let _ = save_hot_ui_state(&root, &st);
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(ver) = name.strip_prefix('v')
+                && kuku_proto::is_newer_semver(ver, max_ver)
+            {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+    kuku_proto::set_active_ota_ui_version(st.active_version);
 }
 
 #[cfg(not(any(
@@ -972,7 +1072,7 @@ fn hex_lower_32(digest: &[u8]) -> String {
         all(target_os = "android", not(feature = "role-agent"))
     ))
 ))]
-fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64), String> {
+pub(crate) fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64), String> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
 
@@ -1817,7 +1917,9 @@ async fn download_and_stage_ui_bundle_unboxed(
     let ver_bg = clean_ver.clone();
     let baseline_bg = artifact.baseline_semver.clone();
     let abi_bg = artifact.required_ipc_abi;
+    let allow_rb_bg = artifact.allow_rollback;
     let saved_bg = saved_archive.clone();
+    let data_dir_bg = data_dir.to_path_buf();
     let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let staging_dir = root.join(format!(".staging-v{ver_bg}-{}", uuid::Uuid::new_v4()));
         if staging_dir.exists() {
@@ -1856,7 +1958,7 @@ async fn download_and_stage_ui_bundle_unboxed(
         }
 
         let final_dir = root.join(format!("v{ver_bg}"));
-        {
+        let (prev_source_ver, prev_source_kind) = {
             let _guard = HOT_UI_LOCK.lock().ok();
             if final_dir.exists() {
                 let _ = fs::remove_dir_all(&final_dir);
@@ -1869,18 +1971,35 @@ async fn download_and_stage_ui_bundle_unboxed(
                 .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
                 .unwrap_or_default();
             st.blacklisted_versions.retain(|b| b != &ver_bg);
+            let mut from_ver = kuku_proto::native_build_version();
+            let mut from_kind = "factory_builtin".to_owned();
             if st.healthy_confirmed
                 && let Some(prev_act) = st.active_version.take()
                 && prev_act != ver_bg
             {
+                from_ver = prev_act.clone();
+                from_kind = "hot_ui".to_owned();
                 st.previous_good_version = Some(prev_act);
+            } else if let Some(ref good_prev) = st.previous_good_version
+                && good_prev != &ver_bg
+            {
+                from_ver = good_prev.clone();
+                from_kind = "hot_ui".to_owned();
             }
-            st.active_version = Some(ver_bg);
+            st.active_version = Some(ver_bg.clone());
             st.pending_boot_attempts = 0;
             st.healthy_confirmed = false;
             save_hot_ui_state(&root, &st)?;
-        }
+            (from_ver, from_kind)
+        };
 
+        let _ = crate::ota_rollback::record_ui_hot_update_tx(
+            &data_dir_bg,
+            &prev_source_ver,
+            &prev_source_kind,
+            &ver_bg,
+            allow_rb_bg,
+        );
         let _ = fs::remove_file(&saved_bg);
         Ok(())
     })
@@ -2009,19 +2128,38 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     let dir_bg = data_dir.to_path_buf();
     let patch_bg = saved_patch.clone();
     let ver_bg = clean_ver.clone();
+    let allow_rb = artifact.allow_rollback;
 
     let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            apply_windows_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
+            apply_windows_core_patch_in_place(
+                ui_bg.as_ref(),
+                &dir_bg,
+                &patch_bg,
+                &ver_bg,
+                allow_rb,
+            )
         }
         #[cfg(target_os = "macos")]
         {
-            apply_macos_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
+            apply_macos_core_patch_in_place(
+                ui_bg.as_ref(),
+                &dir_bg,
+                &patch_bg,
+                &ver_bg,
+                allow_rb,
+            )
         }
         #[cfg(target_os = "linux")]
         {
-            apply_linux_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
+            apply_linux_core_patch_in_place(
+                ui_bg.as_ref(),
+                &dir_bg,
+                &patch_bg,
+                &ver_bg,
+                allow_rb,
+            )
         }
     })
     .await
@@ -2088,7 +2226,7 @@ pub fn launch_windows_installer_elevated_or_direct(
 }
 
 #[cfg(target_os = "windows")]
-pub fn run_elevated_windows_helper_and_wait(
+pub(crate) fn run_elevated_windows_helper_and_wait(
     exe_path: &Path,
     params: &str,
 ) -> Result<(), String> {
@@ -2178,10 +2316,11 @@ pub fn run_elevated_windows_helper_and_wait_with_timeout(
 }
 
 #[cfg(target_os = "windows")]
-fn swap_windows_core_exe_with_service_refresh(
+pub(crate) fn swap_windows_core_exe_with_service_refresh(
     staged_source_exe: &Path,
     target_exe: &Path,
     new_version: &str,
+    old_version_for_system_backup: Option<&str>,
 ) -> Result<(), std::io::Error> {
     let clean_target_str =
         crate::autostart::normalize_windows_exe_path(&target_exe.to_string_lossy());
@@ -2221,8 +2360,47 @@ fn swap_windows_core_exe_with_service_refresh(
     }
 
     if svc_status.service_installed {
-        let stamp_path = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR)
-            .join("service_stamp.json");
+        let sys_root = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR);
+        if let Some(old_ver) = old_version_for_system_backup {
+            let clean_old = old_ver.trim().trim_start_matches(['v', 'V']);
+            if !clean_old.is_empty() && old_exe.is_file() {
+                let sys_rb_root = sys_root.join(crate::ota_rollback::ROLLBACK_DIR_NAME);
+                let sys_core_root = sys_rb_root.join("core");
+                let sys_ver_dir = sys_core_root.join(format!("v{clean_old}"));
+                if sys_core_root.is_dir()
+                    && let Ok(entries) = fs::read_dir(&sys_core_root)
+                {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() && p != sys_ver_dir {
+                            let _ = fs::remove_dir_all(&p);
+                        }
+                    }
+                }
+                let sys_backup_exe = sys_ver_dir.join("kuku-remote-app.exe");
+                if fs::create_dir_all(&sys_ver_dir).is_ok()
+                    && fs::copy(&old_exe, &sys_backup_exe).is_ok()
+                    && let Ok((sha, _)) = compute_file_sha256_streaming(&sys_backup_exe)
+                {
+                    let manifest = crate::ota_rollback::TrustedSystemRollbackManifest {
+                        from_version: clean_old.to_owned(),
+                        to_version: new_version.trim().trim_start_matches(['v', 'V']).to_owned(),
+                        target_exe: clean_target_str.clone(),
+                        backup_path: sys_backup_exe.to_string_lossy().into_owned(),
+                        backup_sha256: sha,
+                        created_at_ms: now_epoch_ms(),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                        let manifest_tmp = sys_rb_root.join("trusted_rollback_manifest.json.tmp");
+                        let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
+                        if fs::write(&manifest_tmp, bytes).is_ok() {
+                            let _ = fs::rename(&manifest_tmp, &manifest_path);
+                        }
+                    }
+                }
+            }
+        }
+        let stamp_path = sys_root.join("service_stamp.json");
         let stamp = serde_json::json!({
             "version": new_version,
             "exe": clean_target_str,
@@ -2236,12 +2414,13 @@ fn swap_windows_core_exe_with_service_refresh(
     Ok(())
 }
 
-/// Entry point for elevated `--apply-windows-core-ota <staged_exe> <target_exe> <version>`.
+/// Entry point for elevated `--apply-windows-core-ota <staged_exe> <target_exe> <version> [old_version]`.
 #[cfg(target_os = "windows")]
 pub fn run_elevated_windows_core_ota_helper(
     staged_exe: &Path,
     target_exe: &Path,
     new_version: &str,
+    old_version: Option<&str>,
 ) -> i32 {
     use std::io::Read as _;
     let mut magic = [0u8; 2];
@@ -2252,7 +2431,12 @@ pub fn run_elevated_windows_core_ota_helper(
     if !ok_mz {
         return 2;
     }
-    match swap_windows_core_exe_with_service_refresh(staged_exe, target_exe, new_version) {
+    match swap_windows_core_exe_with_service_refresh(
+        staged_exe,
+        target_exe,
+        new_version,
+        old_version,
+    ) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -2313,7 +2497,7 @@ pub fn stop_state_network_handles(state: &crate::RemoteAppState) {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn prepare_core_patch_handoff_before_spawn(
+pub(crate) fn prepare_core_patch_handoff_before_spawn(
     ui: &dyn crate::ui_port::UiPort,
     new_version: &str,
     estimated_ms: u32,
@@ -2345,6 +2529,7 @@ fn apply_windows_core_patch_in_place(
     data_dir: &Path,
     saved_gz_path: &Path,
     new_version: &str,
+    allow_rollback: bool,
 ) -> Result<(), String> {
     use std::io::{ErrorKind, Read as _, Write as _};
 
@@ -2390,24 +2575,48 @@ fn apply_windows_core_patch_in_place(
         }
     }
 
-    match swap_windows_core_exe_with_service_refresh(&user_staged_exe, &cur_exe, new_version) {
+    let old_ver = kuku_proto::native_build_version();
+    let backup_exec = crate::ota_rollback::archive_core_backup_and_record_tx(
+        data_dir,
+        &old_ver,
+        new_version,
+        &cur_exe,
+        allow_rollback,
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&user_staged_exe);
+    })?;
+
+    match swap_windows_core_exe_with_service_refresh(
+        &user_staged_exe,
+        &cur_exe,
+        new_version,
+        Some(&old_ver),
+    ) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
             let params = format!(
-                "--apply-windows-core-ota \"{}\" \"{}\" \"{}\"",
+                "--apply-windows-core-ota \"{}\" \"{}\" \"{}\" \"{}\"",
                 user_staged_exe.display(),
                 cur_exe.display(),
-                new_version
+                new_version,
+                old_ver
             );
             if let Err(uac_err) = run_elevated_windows_helper_and_wait(&user_staged_exe, &params) {
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
                 let _ = fs::remove_file(&user_staged_exe);
                 return Err(uac_err);
             }
         }
         Err(err) => {
+            crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
             let _ = fs::remove_file(&user_staged_exe);
             return Err(format!("替换新版核心程序失败: {err}"));
         }
+    }
+
+    if crate::win_service::get_windows_prelogin_status().service_installed {
+        crate::ota_rollback::mark_system_service_backup_ready(data_dir, new_version);
     }
 
     let _ = fs::remove_file(&user_staged_exe);
@@ -2422,6 +2631,7 @@ fn apply_windows_core_patch_in_place(
         "更新完成，正在自动重启...",
     );
     let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
@@ -2433,7 +2643,8 @@ fn apply_windows_core_patch_in_place(
     if handoff_active {
         cmd.arg("--handoff");
     }
-    let _ = cmd.spawn();
+    let child_pid = cmd.spawn().map(|c| c.id()).unwrap_or(0);
+    crate::ota_rollback::spawn_known_good_boot_guardian(&backup_exec, child_pid, data_dir);
     ui.request_exit(0);
     Ok(())
 }
@@ -2491,7 +2702,7 @@ fn verify_macho_header_for_arch(hdr: &[u8], expected_arch: &str) -> Result<(), S
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macho_file_matches_current_arch(bin_path: &Path) -> Result<(), String> {
+pub(crate) fn verify_macho_file_matches_current_arch(bin_path: &Path) -> Result<(), String> {
     use std::io::Read;
     let mut f = fs::File::open(bin_path)
         .map_err(|e| format!("读取新版 macOS 主程序架构头失败: {e}"))?;
@@ -2503,11 +2714,46 @@ fn verify_macho_file_matches_current_arch(bin_path: &Path) -> Result<(), String>
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn verify_macos_app_codesign(app_path: &Path, bin_path: &Path) -> Result<(), String> {
+    // Fast offline Mach-O CodeDirectory verification (`<30ms`, 0 `ocsp.apple.com` network stall!):
+    // `.app.tar.gz` has ALREADY passed air-gapped Ed25519 (`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`) +
+    // SHA-256 verification; `--verify --no-strict` checks the signed binary locally before swap.
+    let verify_out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--no-strict"])
+        .arg(bin_path)
+        .output()
+        .map_err(|e| format!("执行 codesign 签名校验失败: {e}"))?;
+    if !verify_out.status.success() {
+        return Err(
+            "KuKu Remote.app 代码签名校验未通过，已拒绝替换以保护录屏与辅助功能权限".into(),
+        );
+    }
+    let info_out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dvvv"])
+        .arg(app_path)
+        .output()
+        .map_err(|e| format!("读取应用签名标识失败: {e}"))?;
+    let cs_meta = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&info_out.stdout),
+        String::from_utf8_lossy(&info_out.stderr)
+    );
+    if !cs_meta.contains("Identifier=com.kukuvm.remote")
+        || cs_meta.contains("Info.plist=not bound")
+        || cs_meta.contains("linker-signed")
+    {
+        return Err("KuKu Remote.app 签名 Identifier 不匹配，已拦截替换".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn apply_macos_core_patch_in_place(
     ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
     saved_tar_gz: &Path,
     new_version: &str,
+    allow_rollback: bool,
 ) -> Result<(), String> {
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     // Expected layout: `/Applications/KuKu Remote.app/Contents/MacOS/kuku-remote-app`
@@ -2554,51 +2800,33 @@ fn apply_macos_core_patch_in_place(
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(arch_err);
     }
+    if let Err(cs_err) = verify_macos_app_codesign(&staged_app, &staged_bin) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(cs_err);
+    }
 
-    // Fast offline Mach-O CodeDirectory verification (`<30ms`, 0 `ocsp.apple.com` network stall!):
-    // `.app.tar.gz` has ALREADY passed air-gapped Ed25519 (`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`) +
-    // SHA-256 verification; `--verify --no-strict` checks the signed binary locally before swap.
-    let verify_out = std::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--no-strict"])
-        .arg(&staged_bin)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&stage_dir);
-            format!("执行 codesign 签名校验失败: {e}")
-        })?;
-    if !verify_out.status.success() {
+    let old_ver = kuku_proto::native_build_version();
+    let backup_exec = crate::ota_rollback::archive_core_backup_and_record_tx(
+        data_dir,
+        &old_ver,
+        new_version,
+        &app_bundle,
+        allow_rollback,
+    )
+    .inspect_err(|_| {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err("新版 KuKu Remote.app 代码签名校验未通过，已拒绝替换以保护录屏与辅助功能权限".into());
-    }
-    let info_out = std::process::Command::new("/usr/bin/codesign")
-        .args(["-dvvv"])
-        .arg(&staged_app)
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&stage_dir);
-            format!("读取新版签名标识失败: {e}")
-        })?;
-    let cs_meta = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&info_out.stdout),
-        String::from_utf8_lossy(&info_out.stderr)
-    );
-    if !cs_meta.contains("Identifier=com.kukuvm.remote")
-        || cs_meta.contains("Info.plist=not bound")
-        || cs_meta.contains("linker-signed")
-    {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err("新版 KuKu Remote.app 签名 Identifier 不匹配，已拦截替换".into());
-    }
+    })?;
 
     let backup_app = apps_parent.join(".KuKu-Remote-backup.app");
     let _ = fs::remove_dir_all(&backup_app);
     fs::rename(&app_bundle, &backup_app).map_err(|e| {
+        crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
         let _ = fs::remove_dir_all(&stage_dir);
         format!("备份旧版 KuKu Remote.app 失败: {e}")
     })?;
     if let Err(e) = fs::rename(&staged_app, &app_bundle) {
         let _ = fs::rename(&backup_app, &app_bundle);
+        crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("替换新版 KuKu Remote.app 失败: {e}"));
     }
@@ -2616,6 +2844,7 @@ fn apply_macos_core_patch_in_place(
         "更新完成，正在自动重启...",
     );
     let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
@@ -2627,6 +2856,9 @@ fn apply_macos_core_patch_in_place(
         cmd.arg("--handoff");
     }
     let _ = cmd.spawn();
+    // On macOS, `/usr/bin/open` exits immediately with 0 after handing off to LaunchServices;
+    // pass `0` so Known-Good Boot Guardian tracks `state.active_boot_pid` written in Phase 0.
+    crate::ota_rollback::spawn_known_good_boot_guardian(&backup_exec, 0, data_dir);
     ui.request_exit(0);
     Ok(())
 }
@@ -2635,7 +2867,7 @@ fn apply_macos_core_patch_in_place(
 /// `ELFDATA2LSB`) matches `expected_arch` (`e_machine = 62` for `x86_64`, `183` for `aarch64`),
 /// preventing cross-architecture CorePatch packages from overwriting the running binary.
 #[cfg(any(target_os = "linux", test))]
-fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), String> {
+pub(crate) fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), String> {
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const EM_X86_64: u16 = 62;
@@ -2679,6 +2911,7 @@ fn apply_linux_core_patch_in_place(
     data_dir: &Path,
     saved_gz_path: &Path,
     new_version: &str,
+    allow_rollback: bool,
 ) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
@@ -2733,12 +2966,25 @@ fn apply_linux_core_patch_in_place(
         }
     }
 
+    let old_ver = kuku_proto::native_build_version();
+    let backup_exec = crate::ota_rollback::archive_core_backup_and_record_tx(
+        data_dir,
+        &old_ver,
+        new_version,
+        &target_bin,
+        allow_rollback,
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&staging);
+    })?;
+
     if let Ok(meta) = fs::metadata(&staging) {
         let mut perms = meta.permissions();
         perms.set_mode(0o755);
         let _ = fs::set_permissions(&staging, perms);
     }
     if let Err(e) = fs::rename(&staging, &target_bin) {
+        crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
         let _ = fs::remove_file(&staging);
         return Err(format!("原子替换 Linux 二进制失败: {e}"));
     }
@@ -2754,6 +3000,7 @@ fn apply_linux_core_patch_in_place(
         "更新完成，正在自动重启...",
     );
     let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
@@ -2762,7 +3009,8 @@ fn apply_linux_core_patch_in_place(
     if handoff_active {
         cmd.arg("--handoff");
     }
-    let _ = cmd.spawn();
+    let child_pid = cmd.spawn().map(|c| c.id()).unwrap_or(0);
+    crate::ota_rollback::spawn_known_good_boot_guardian(&backup_exec, child_pid, data_dir);
     ui.request_exit(0);
     Ok(())
 }
@@ -2809,6 +3057,7 @@ pub fn spawn_background_ui_ota_prefetch(
             };
             if info.update_mode == "ui_hot"
                 && let Some(ref bundle) = info.ota_ui_bundle
+                && !crate::ota_rollback::is_version_suppressed(&data_dir, &bundle.version)
             {
                 let _ = download_and_stage_ui_bundle(
                     None,

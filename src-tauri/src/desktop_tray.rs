@@ -100,7 +100,10 @@ pub fn request_app_quit(app: &AppHandle) {
     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
     #[cfg(not(mobile))]
     if let Some(st) = app.try_state::<crate::RemoteAppState>() {
-        kuku_proto::mark_clean_process_exit(&st.data_dir);
+        if !kuku_remote::portable::is_read_only_portable() {
+            kuku_proto::mark_clean_process_exit(&st.data_dir);
+        }
+        kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
     }
     app.exit(0);
 }
@@ -777,6 +780,30 @@ fn current_primary_work_hash(app: &AppHandle) -> u64 {
     raw.max(1)
 }
 
+#[cfg(any(not(mobile), test))]
+pub(crate) fn compute_default_guard_top_right_position(
+    (work_left, work_top, work_right, work_bottom): (i32, i32, i32, i32),
+    (win_w, win_h): (i32, i32),
+    scale: f64,
+    is_macos: bool,
+) -> (i32, i32) {
+    let scale = scale.max(0.5);
+    let margin_x = (16.0 * scale).round() as i32;
+    let top_margin = if is_macos {
+        (12.0 * scale).round() as i32
+    } else {
+        // Leave top-right ~44dp below maximized windows' `— □ ×` titlebar buttons so normal
+        // close/maximize clicks never collide with the floating banner.
+        (44.0 * scale).round() as i32
+    };
+    let min_x = work_left + (8.0 * scale).round() as i32;
+    let min_y = work_top + (8.0 * scale).round() as i32;
+    let max_y = (work_bottom - win_h - (8.0 * scale).round() as i32).max(min_y);
+    let bx = (work_right - win_w - margin_x).max(min_x);
+    let by = (work_top + top_margin).clamp(min_y, max_y);
+    (bx, by)
+}
+
 #[cfg(not(mobile))]
 fn position_guard_window(
     app: &AppHandle,
@@ -827,15 +854,15 @@ fn position_guard_window(
         let max_y = (work_bottom - win_h - (8.0 * scale).round() as i32).max(min_y);
         (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
     } else {
-        // Anchor by default to bottom-right above the taskbar/dock so maximized windows'
-        // top-right `— □ ×` close/maximize buttons are NEVER obstructed.
-        let margin = (16.0 * scale).round() as i32;
-        let min_x = work_left + (8.0 * scale).round() as i32;
-        let min_y = work_top + (8.0 * scale).round() as i32;
-        let bx = (work_right - win_w - margin).max(min_x);
-        let by = (work_bottom - win_h - margin).max(min_y);
-        (bx, by)
+        compute_default_guard_top_right_position(
+            (work_left, work_top, work_right, work_bottom),
+            (win_w, win_h),
+            scale,
+            cfg!(target_os = "macos"),
+        )
     };
+    #[cfg(target_os = "windows")]
+    crate::desktop_host::platform::clear_host_guard_dodge_state();
     let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
         target_x, target_y,
     )));
@@ -939,6 +966,8 @@ pub fn move_guard_window_by_delta(app: &AppHandle, dx: f64, dy: f64) -> Result<(
             (cand_phys_x, cand_phys_y, next_lx, next_ly)
         };
 
+        #[cfg(target_os = "windows")]
+        crate::desktop_host::platform::clear_host_guard_dodge_state();
         let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
             clamped_x, clamped_y,
         )));
@@ -982,17 +1011,27 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
             let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
                 return;
             };
+            #[cfg(target_os = "windows")]
+            crate::desktop_host::platform::clear_host_guard_dodge_state();
             let monitor = win
                 .current_monitor()
                 .ok()
                 .flatten()
                 .or_else(|| resolve_target_monitor(&app_clone));
             let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor());
-            let prev_right_edge = win
-                .outer_position()
+            let has_custom_pos = CUSTOM_GUARD_LOGICAL_POS
+                .lock()
                 .ok()
-                .zip(win.outer_size().ok())
-                .map(|(pos, sz)| (pos.x + (sz.width as i32), pos.y));
+                .and_then(|g| *g)
+                .is_some();
+            let prev_right_edge = if has_custom_pos {
+                win.outer_position()
+                    .ok()
+                    .zip(win.outer_size().ok())
+                    .map(|(pos, sz)| (pos.x + (sz.width as i32), pos.y))
+            } else {
+                None
+            };
 
             let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                 next_w, next_h,
@@ -1071,5 +1110,41 @@ mod tests {
         assert_eq!(resolve_host_guard_layout(false, true), (true, 172.0, 36.0));
         assert_eq!(resolve_host_guard_layout(true, false), (false, 476.0, 96.0));
         assert_eq!(resolve_host_guard_layout(true, true), (false, 476.0, 96.0));
+    }
+
+    #[test]
+    fn guard_banner_default_position_anchors_top_right_across_platforms() {
+        // macOS (work_top starts below menu bar, e.g. y = 25): anchors top-right near y = 25 + 12*scale
+        let (mx, my) = super::compute_default_guard_top_right_position(
+            (0, 25, 1728, 1080),
+            (952, 116),
+            2.0,
+            true,
+        );
+        assert_eq!(mx, 1728 - 952 - 32);
+        assert_eq!(my, 25 + 24);
+        assert!(my < 25 + 1080 / 2);
+
+        // Windows / Linux: anchors top-right at work_top + 44*scale (below window caption buttons, never bottom-right)
+        let (wx, wy) = super::compute_default_guard_top_right_position(
+            (0, 0, 1920, 1040),
+            (476, 58),
+            1.0,
+            false,
+        );
+        assert_eq!(wx, 1920 - 476 - 16);
+        assert_eq!(wy, 44);
+        assert!(wy < 1040 / 2);
+
+        // Secondary HiDPI monitor with non-zero negative/positive origin
+        let (sx, sy) = super::compute_default_guard_top_right_position(
+            (1920, -200, 3840, 840),
+            (714, 87),
+            1.5,
+            false,
+        );
+        assert_eq!(sx, 3840 - 714 - 24);
+        assert_eq!(sy, -200 + 66);
+        assert!(sy < -200 + 1040 / 2);
     }
 }

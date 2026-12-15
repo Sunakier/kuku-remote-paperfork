@@ -18,15 +18,20 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::piv::apdu::PivSlot;
-use crate::piv::envelope::{
-    build_passphrase_keyslot, build_piv_keyslot, unwrap_32_hex_key_piv_ecdh,
-    unwrap_32_key_argon2id,
+#[cfg(feature = "piv")]
+use crate::piv::PivCardTransport;
+#[cfg(feature = "piv")]
+use crate::piv::envelope::unwrap_32_hex_key_piv_ecdh;
+pub use crate::piv_software::{
+    PivSlot, PortableVaultHeader, PortableVaultPayload, VAULT_MAGIC, build_passphrase_keyslot,
+    build_piv_keyslot, open_portable_vault_with_vmk, parse_portable_vault_header,
+    seal_portable_vault_bytes, sha256_hex_bytes, unwrap_32_key_argon2id, wrap_32_hex_key_piv_p256,
+    wrap_32_key_argon2id,
 };
-use crate::piv::{PivCardTransport, sha256_hex_bytes};
+use crate::piv_software::MAX_DECOMPRESSED_VAULT_BYTES;
 use crate::system_proxy::NetworkProxySettings;
-use crate::vault::SavedHostBookmark;
-use crate::{StandbySelfHostedConfig, zeroize_bytes};
+use crate::vault::{SavedHostBookmark, ZeroizingBytes, ZeroizingVec};
+use crate::{StandbySelfHostedConfig, zeroize_string};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncRecordMeta {
@@ -74,7 +79,36 @@ pub struct VaultSyncDocument {
     pub updated_at_ms: u64,
 }
 
-/// Field-level LWW-Map merge for Plane A (`SyncPrefsV2Payload`).
+fn sync_policy_str(policy: SyncPolicy) -> &'static str {
+    match policy {
+        SyncPolicy::PivOrPassphrase => "piv_or_passphrase",
+        SyncPolicy::HardwareOnly => "hardware_only",
+    }
+}
+
+fn canonical_json_bytes<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
+}
+
+fn scrub_bookmark_tombstone(item: &mut VaultSyncBookmarkItem) {
+    if item.deleted_at_ms.is_some()
+        && let Some(ref mut pin) = item.bookmark.security_pin
+    {
+        zeroize_string(pin);
+        item.bookmark.security_pin = None;
+    }
+}
+
+fn scrub_relay_tombstone(item: &mut VaultSyncRelayItem) {
+    if item.deleted_at_ms.is_some()
+        && let Some(ref mut tok) = item.relay.access_token
+    {
+        zeroize_string(tok);
+        item.relay.access_token = None;
+    }
+}
+
+/// Field-level LWW-Map merge for Plane A (`SyncPrefsV2Payload`), strictly commutative.
 pub fn merge_prefs_v2(
     local: &SyncPrefsV2Payload,
     remote: &SyncPrefsV2Payload,
@@ -86,7 +120,11 @@ pub fn merge_prefs_v2(
     for (k, rv) in &remote.fields {
         match merged.get(k) {
             Some(lv) if lv.updated_at_ms > rv.updated_at_ms => {}
-            Some(lv) if lv.updated_at_ms == rv.updated_at_ms && lv.rev >= rv.rev => {}
+            Some(lv) if lv.updated_at_ms == rv.updated_at_ms && lv.rev > rv.rev => {}
+            Some(lv)
+                if lv.updated_at_ms == rv.updated_at_ms
+                    && lv.rev == rv.rev
+                    && canonical_json_bytes(&lv.value) >= canonical_json_bytes(&rv.value) => {}
             _ => {
                 merged.insert(k.clone(), rv.clone());
             }
@@ -110,24 +148,25 @@ pub fn set_pref_v2_field(
     value: serde_json::Value,
     now_ms: u64,
 ) {
-    let next_rev = prefs
+    let (next_rev, effective_ts) = prefs
         .fields
         .get(key)
-        .map(|f| f.rev.saturating_add(1))
-        .unwrap_or(1);
+        .map(|f| (f.rev.saturating_add(1), now_ms.max(f.updated_at_ms)))
+        .unwrap_or((1, now_ms));
     prefs.fields.insert(
         key.to_owned(),
         SyncPrefField {
             value,
-            updated_at_ms: now_ms,
+            updated_at_ms: effective_ts,
             rev: next_rev,
         },
     );
     prefs.version = prefs.version.max(2);
-    prefs.updated_at_ms = prefs.updated_at_ms.max(now_ms);
+    prefs.updated_at_ms = prefs.updated_at_ms.max(effective_ts);
 }
 
 /// Per-record CRDT/LWW merge with `deleted_at_ms` tombstones for Plane B E2EE Vault (`409 Conflict` safe).
+/// Strictly commutative (`merge(a, b) == merge(b, a)`) and scrubs secrets on tombstoned items.
 pub fn merge_vault_sync_documents(
     local: &VaultSyncDocument,
     remote: &VaultSyncDocument,
@@ -139,37 +178,73 @@ pub fn merge_vault_sync_documents(
 
     let mut bm_map: HashMap<String, VaultSyncBookmarkItem> = HashMap::new();
     for (id, item) in &local.bookmarks {
-        bm_map.insert(id.clone(), item.clone());
+        let mut clean = item.clone();
+        scrub_bookmark_tombstone(&mut clean);
+        bm_map.insert(id.clone(), clean);
     }
-    for (id, r_item) in &remote.bookmarks {
-        match bm_map.get(id) {
-            Some(l_item) if l_item.updated_at_ms > r_item.updated_at_ms => {}
-            Some(l_item)
-                if l_item.updated_at_ms == r_item.updated_at_ms
-                    && l_item.deleted_at_ms.is_some()
-                    && r_item.deleted_at_ms.is_none() => {}
-            _ => {
-                bm_map.insert(id.clone(), r_item.clone());
+    for (id, r_raw) in &remote.bookmarks {
+        let mut r_item = r_raw.clone();
+        scrub_bookmark_tombstone(&mut r_item);
+        let r_eff = r_item.updated_at_ms.max(r_item.deleted_at_ms.unwrap_or(0));
+        let r_del = r_item.deleted_at_ms.is_some();
+        let take_remote = match bm_map.get(id) {
+            None => true,
+            Some(l_item) => {
+                let l_eff = l_item.updated_at_ms.max(l_item.deleted_at_ms.unwrap_or(0));
+                let l_del = l_item.deleted_at_ms.is_some();
+                if r_eff != l_eff {
+                    r_eff > l_eff
+                } else if r_del != l_del {
+                    r_del
+                } else {
+                    canonical_json_bytes(&r_item) > canonical_json_bytes(l_item)
+                }
             }
+        };
+        if take_remote {
+            bm_map.insert(id.clone(), r_item);
         }
     }
     out.bookmarks = bm_map.into_iter().collect();
 
     let mut relay_map: HashMap<String, VaultSyncRelayItem> = HashMap::new();
     for (id, item) in &local.self_hosted_relays {
-        relay_map.insert(id.clone(), item.clone());
+        let mut clean = item.clone();
+        scrub_relay_tombstone(&mut clean);
+        relay_map.insert(id.clone(), clean);
     }
-    for (id, r_item) in &remote.self_hosted_relays {
-        match relay_map.get(id) {
-            Some(l_item) if l_item.updated_at_ms > r_item.updated_at_ms => {}
-            _ => {
-                relay_map.insert(id.clone(), r_item.clone());
+    for (id, r_raw) in &remote.self_hosted_relays {
+        let mut r_item = r_raw.clone();
+        scrub_relay_tombstone(&mut r_item);
+        let r_eff = r_item.updated_at_ms.max(r_item.deleted_at_ms.unwrap_or(0));
+        let r_del = r_item.deleted_at_ms.is_some();
+        let take_remote = match relay_map.get(id) {
+            None => true,
+            Some(l_item) => {
+                let l_eff = l_item.updated_at_ms.max(l_item.deleted_at_ms.unwrap_or(0));
+                let l_del = l_item.deleted_at_ms.is_some();
+                if r_eff != l_eff {
+                    r_eff > l_eff
+                } else if r_del != l_del {
+                    r_del
+                } else {
+                    canonical_json_bytes(&r_item) > canonical_json_bytes(l_item)
+                }
             }
+        };
+        if take_remote {
+            relay_map.insert(id.clone(), r_item);
         }
     }
     out.self_hosted_relays = relay_map.into_iter().collect();
 
-    if remote.standby_updated_at_ms > local.standby_updated_at_ms {
+    let take_remote_standby = if remote.standby_updated_at_ms != local.standby_updated_at_ms {
+        remote.standby_updated_at_ms > local.standby_updated_at_ms
+    } else {
+        canonical_json_bytes(&remote.standby_self_hosted)
+            > canonical_json_bytes(&local.standby_self_hosted)
+    };
+    if take_remote_standby {
         out.standby_self_hosted = remote.standby_self_hosted.clone();
         out.standby_updated_at_ms = remote.standby_updated_at_ms;
     } else {
@@ -177,7 +252,13 @@ pub fn merge_vault_sync_documents(
         out.standby_updated_at_ms = local.standby_updated_at_ms;
     }
 
-    if remote.network_proxy_updated_at_ms > local.network_proxy_updated_at_ms {
+    let take_remote_proxy =
+        if remote.network_proxy_updated_at_ms != local.network_proxy_updated_at_ms {
+            remote.network_proxy_updated_at_ms > local.network_proxy_updated_at_ms
+        } else {
+            canonical_json_bytes(&remote.network_proxy) > canonical_json_bytes(&local.network_proxy)
+        };
+    if take_remote_proxy {
         out.network_proxy = remote.network_proxy.clone();
         out.network_proxy_updated_at_ms = remote.network_proxy_updated_at_ms;
     } else {
@@ -185,7 +266,13 @@ pub fn merge_vault_sync_documents(
         out.network_proxy_updated_at_ms = local.network_proxy_updated_at_ms;
     }
 
-    if remote.port_mapping_updated_at_ms > local.port_mapping_updated_at_ms {
+    let take_remote_pm = if remote.port_mapping_updated_at_ms != local.port_mapping_updated_at_ms {
+        remote.port_mapping_updated_at_ms > local.port_mapping_updated_at_ms
+    } else {
+        canonical_json_bytes(&remote.port_mapping_rules_json)
+            > canonical_json_bytes(&local.port_mapping_rules_json)
+    };
+    if take_remote_pm {
         out.port_mapping_rules_json = remote.port_mapping_rules_json.clone();
         out.port_mapping_updated_at_ms = remote.port_mapping_updated_at_ms;
     } else {
@@ -197,25 +284,44 @@ pub fn merge_vault_sync_documents(
     out
 }
 
+fn sync_vault_aad(keyring_version: u32, sync_policy: SyncPolicy, revision: u64) -> String {
+    format!(
+        "kuku-sync-vault-v1|{keyring_version}|{}|{revision}",
+        sync_policy_str(sync_policy)
+    )
+}
+
 pub fn seal_sync_vault(
     sync_dek: &[u8; 32],
     keyring_version: u32,
+    sync_policy: SyncPolicy,
     revision: u64,
     doc: &VaultSyncDocument,
     now_ms: u64,
 ) -> Result<EncryptedVaultSyncPayload, String> {
-    let json = serde_json::to_vec(doc)
-        .map_err(|e| format!("serialize VaultSyncDocument failed: {e}"))?;
+    let mut sanitized = doc.clone();
+    for item in sanitized.bookmarks.values_mut() {
+        scrub_bookmark_tombstone(item);
+    }
+    for item in sanitized.self_hosted_relays.values_mut() {
+        scrub_relay_tombstone(item);
+    }
+
+    let json = ZeroizingVec::new(
+        serde_json::to_vec(&sanitized)
+            .map_err(|e| format!("serialize VaultSyncDocument failed: {e}"))?,
+    );
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&json)
         .map_err(|e| format!("compress sync vault failed: {e}"))?;
-    let compressed = enc
-        .finish()
-        .map_err(|e| format!("finish sync vault compress failed: {e}"))?;
+    let compressed = ZeroizingVec::new(
+        enc.finish()
+            .map_err(|e| format!("finish sync vault compress failed: {e}"))?,
+    );
 
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let aad = format!("kuku-sync-vault-v1|{keyring_version}");
+    let aad = sync_vault_aad(keyring_version, sync_policy, revision);
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, sync_dek)
         .map_err(|_| "invalid sync_dek".to_owned())?;
     let key = LessSafeKey::new(unbound);
@@ -223,7 +329,7 @@ pub fn seal_sync_vault(
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce_bytes),
         Aad::from(aad.as_bytes()),
-        &mut buf,
+        &mut *buf,
     )
     .map_err(|_| "sync vault AEAD seal failed".to_owned())?;
 
@@ -244,6 +350,7 @@ pub fn seal_sync_vault(
 
 pub fn open_sync_vault(
     sync_dek: &[u8; 32],
+    sync_policy: SyncPolicy,
     payload: &EncryptedVaultSyncPayload,
 ) -> Result<VaultSyncDocument, String> {
     if payload.ciphertext_b64.trim().is_empty() {
@@ -260,42 +367,57 @@ pub fn open_sync_vault(
         return Err("sync vault ciphertext truncated".into());
     }
     let nonce_bytes: [u8; 12] = wire[..12].try_into().unwrap();
-    let mut ct = wire[12..].to_vec();
-    let aad = format!("kuku-sync-vault-v1|{}", payload.keyring_version);
+    let mut ct = ZeroizingVec::new(wire[12..].to_vec());
+    let aad = sync_vault_aad(payload.keyring_version, sync_policy, payload.revision);
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, sync_dek)
         .map_err(|_| "invalid sync_dek".to_owned())?;
     let key = LessSafeKey::new(unbound);
-    let compressed = key
+    let compressed_len = key
         .open_in_place(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(aad.as_bytes()),
             &mut ct,
         )
-        .map_err(|_| "sync vault AEAD decryption failed".to_owned())?;
+        .map_err(|_| "sync vault AEAD decryption failed".to_owned())?
+        .len();
+    ct.truncate(compressed_len);
 
-    let mut dec = ZlibDecoder::new(&compressed[..]);
-    let mut json = Vec::new();
-    dec.read_to_end(&mut json)
+    let dec = ZlibDecoder::new(&ct[..]);
+    let mut limited = dec.take((MAX_DECOMPRESSED_VAULT_BYTES as u64) + 1);
+    let mut json = ZeroizingVec::new(Vec::new());
+    limited
+        .read_to_end(&mut json)
         .map_err(|e| format!("decompress sync vault failed: {e}"))?;
+    if json.len() > MAX_DECOMPRESSED_VAULT_BYTES {
+        return Err("decompressed sync vault exceeds 8 MiB safety cap".into());
+    }
     serde_json::from_slice(&json).map_err(|e| format!("parse VaultSyncDocument failed: {e}"))
 }
 
-pub fn sync_dek_wrap_context(keyring_version: u32) -> String {
-    format!("kuku-sync-dek-v1|{keyring_version}")
+pub fn sync_dek_wrap_context(keyring_version: u32, sync_policy: SyncPolicy) -> String {
+    format!(
+        "kuku-sync-dek-v1|{keyring_version}|{}",
+        sync_policy_str(sync_policy)
+    )
 }
 
+#[cfg(feature = "piv")]
 pub fn unwrap_sync_dek_with_piv(
     card: &mut dyn PivCardTransport,
     key_id: &str,
     default_km_slot: PivSlot,
     keyring: &SyncKeyringPayload,
 ) -> Result<[u8; 32], String> {
+    let key_id_trimmed = key_id.trim();
+    if key_id_trimmed.is_empty() {
+        return Err("PIV key_id must not be empty".into());
+    }
     let slot = keyring
         .keyslots
         .iter()
         .find(|ks| {
             ks.kind == SyncKeyslotKind::PivEcdhP256
-                && (ks.piv_key_id.as_deref() == Some(key_id) || key_id.is_empty())
+                && ks.piv_key_id.as_deref() == Some(key_id_trimmed)
         })
         .ok_or_else(|| "云端密钥环中未找到当前安全密钥的 Keyslot".to_owned())?;
     let km_slot = slot
@@ -310,7 +432,7 @@ pub fn unwrap_sync_dek_with_piv(
     unwrap_32_hex_key_piv_ecdh(
         card,
         km_slot,
-        &sync_dek_wrap_context(keyring.keyring_version),
+        &sync_dek_wrap_context(keyring.keyring_version, keyring.sync_policy),
         epk_hex,
         &slot.wrapped_sync_dek,
     )
@@ -334,7 +456,7 @@ pub fn unwrap_sync_dek_with_passphrase(
         .ok_or_else(|| "passphrase slot missing kdf_salt_hex".to_owned())?;
     unwrap_32_key_argon2id(
         passphrase,
-        &sync_dek_wrap_context(keyring.keyring_version),
+        &sync_dek_wrap_context(keyring.keyring_version, keyring.sync_policy),
         salt_hex,
         slot.kdf_m_kib.unwrap_or(65_536),
         slot.kdf_t.unwrap_or(3),
@@ -352,7 +474,7 @@ pub fn build_sync_keyring(
     passphrase: Option<&str>,
     now_ms: u64,
 ) -> Result<SyncKeyringPayload, String> {
-    let ctx = sync_dek_wrap_context(keyring_version);
+    let ctx = sync_dek_wrap_context(keyring_version, sync_policy);
     let mut keyslots: Vec<SyncKeyslotEntry> = Vec::new();
     for (idx, (kid, km_slot, pub_sec1)) in piv_recipients.iter().enumerate() {
         let slot_id = if idx == 0 {
@@ -396,21 +518,41 @@ pub fn build_sync_keyring(
 pub fn rotate_sync_dek_for_remaining_slots(
     old_keyring: &SyncKeyringPayload,
     active_piv_recipients: &[(String, PivSlot, Vec<u8>)],
-    passphrase: Option<&str>,
+    new_passphrase_opt: Option<&str>,
     now_ms: u64,
 ) -> Result<([u8; 32], SyncKeyringPayload), String> {
-    let mut new_dek = [0u8; 32];
-    rand::rng().fill_bytes(&mut new_dek);
-    let next_ver = old_keyring.keyring_version.saturating_add(1).max(1);
+    if old_keyring.keyring_version == u32::MAX {
+        return Err("SyncKeyring version overflow (u32::MAX)".into());
+    }
+    let had_passphrase_slot = old_keyring
+        .keyslots
+        .iter()
+        .any(|ks| ks.kind == SyncKeyslotKind::Argon2idPassphrase);
+    let has_new_passphrase = new_passphrase_opt
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if old_keyring.sync_policy == SyncPolicy::PivOrPassphrase
+        && had_passphrase_slot
+        && !has_new_passphrase
+    {
+        return Err(
+            "当前密钥环在 piv_or_passphrase 策略下存在恢复口令槽位，轮换 SyncDEK 必须提供恢复口令以免静默丢失口令槽位"
+                .into(),
+        );
+    }
+
+    let mut new_dek = ZeroizingBytes::<32>::zeroed();
+    rand::rng().fill_bytes(&mut *new_dek);
+    let next_ver = old_keyring.keyring_version.checked_add(1).unwrap_or(1).max(1);
     let keyring = build_sync_keyring(
         next_ver,
         old_keyring.sync_policy,
         &new_dek,
         active_piv_recipients,
-        passphrase,
+        new_passphrase_opt,
         now_ms,
     )?;
-    Ok((new_dek, keyring))
+    Ok((new_dek.into_inner(), keyring))
 }
 
 pub fn new_random_32() -> [u8; 32] {
@@ -458,8 +600,10 @@ pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
     if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.as_chunks::<4>().0 {
+    let total_chunks = cleaned.len() / 4;
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
         let a = val(chunk[0]).ok_or_else(|| "invalid base64 char".to_owned())?;
         let b = val(chunk[1]).ok_or_else(|| "invalid base64 char".to_owned())?;
         out.push((a << 2) | (b >> 4));
@@ -469,8 +613,10 @@ pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
             if chunk[3] != b'=' {
                 let d = val(chunk[3]).ok_or_else(|| "invalid base64 char".to_owned())?;
                 out.push((c << 6) | d);
+            } else if !is_last {
+                return Err("invalid mid-string base64 padding".into());
             }
-        } else if chunk[3] != b'=' {
+        } else if !is_last || chunk[3] != b'=' {
             return Err("invalid base64 padding".into());
         }
     }
@@ -478,26 +624,153 @@ pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode_32_hex(hex_str: &str) -> Result<[u8; 32], String> {
-    let mut raw = hex_decode_vec(hex_str.trim())?;
+    let raw = ZeroizingVec::new(hex_decode_vec(hex_str.trim())?);
     if raw.len() != 32 {
-        zeroize_bytes(&mut raw);
         return Err("expected 32-byte hex key".into());
     }
-    let mut out = [0u8; 32];
+    let mut out = ZeroizingBytes::<32>::zeroed();
     out.copy_from_slice(&raw);
-    zeroize_bytes(&mut raw);
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::piv::{
-        MockPivCard, generate_p256_keypair, select_piv_applet, verify_pin,
-    };
 
     #[test]
+    fn software_sync_crdt_commutativity_aad_and_tombstone_scrub_work() {
+        // Monotonic set_pref_v2_field & commutative merge_prefs_v2
+        let mut p_a = SyncPrefsV2Payload::default();
+        set_pref_v2_field(&mut p_a, "theme", serde_json::json!("dark"), 200);
+        set_pref_v2_field(&mut p_a, "theme", serde_json::json!("midnight"), 150);
+        assert_eq!(p_a.fields["theme"].updated_at_ms, 200);
+        assert_eq!(p_a.fields["theme"].rev, 2);
+
+        let mut p_b = SyncPrefsV2Payload::default();
+        set_pref_v2_field(&mut p_b, "theme", serde_json::json!("light"), 200);
+        set_pref_v2_field(&mut p_b, "theme", serde_json::json!("day"), 200);
+        assert_eq!(merge_prefs_v2(&p_a, &p_b), merge_prefs_v2(&p_b, &p_a));
+
+        // CRDT bookmark + relay tombstone merge: commutativity + secret scrubbing
+        let mut d1 = VaultSyncDocument::default();
+        d1.bookmarks.insert(
+            "h1".into(),
+            VaultSyncBookmarkItem {
+                bookmark: SavedHostBookmark {
+                    host_id: "h1".into(),
+                    host_name: "Office".into(),
+                    addr: "10.0.0.5:17580".into(),
+                    security_pin: Some("9988".into()),
+                    host_identity_pubkey_hex: None,
+                    ..Default::default()
+                },
+                updated_at_ms: 100,
+                deleted_at_ms: Some(250),
+            },
+        );
+        d1.self_hosted_relays.insert(
+            "r1".into(),
+            VaultSyncRelayItem {
+                relay: SelfHostedRelayNode {
+                    id: "r1".into(),
+                    name: "Home Relay".into(),
+                    ws_url: "wss://relay.example/ws".into(),
+                    access_token: Some("secret-relay-tok".into()),
+                    ..Default::default()
+                },
+                updated_at_ms: 100,
+                deleted_at_ms: Some(300),
+            },
+        );
+
+        let mut d2 = VaultSyncDocument::default();
+        d2.bookmarks.insert(
+            "h1".into(),
+            VaultSyncBookmarkItem {
+                bookmark: SavedHostBookmark {
+                    host_id: "h1".into(),
+                    host_name: "Office".into(),
+                    addr: "10.0.0.5:17580".into(),
+                    security_pin: Some("9988".into()),
+                    host_identity_pubkey_hex: None,
+                    ..Default::default()
+                },
+                updated_at_ms: 250,
+                deleted_at_ms: None,
+            },
+        );
+        d2.self_hosted_relays.insert(
+            "r1".into(),
+            VaultSyncRelayItem {
+                relay: SelfHostedRelayNode {
+                    id: "r1".into(),
+                    name: "Home Relay".into(),
+                    ws_url: "wss://relay.example/ws".into(),
+                    access_token: Some("secret-relay-tok".into()),
+                    ..Default::default()
+                },
+                updated_at_ms: 300,
+                deleted_at_ms: None,
+            },
+        );
+
+        let m12 = merge_vault_sync_documents(&d1, &d2);
+        let m21 = merge_vault_sync_documents(&d2, &d1);
+        assert_eq!(m12, m21, "CRDT merge MUST be commutative");
+        assert!(m12.bookmarks["h1"].deleted_at_ms.is_some());
+        assert!(
+            m12.bookmarks["h1"].bookmark.security_pin.is_none(),
+            "tombstoned bookmark security_pin MUST be scrubbed"
+        );
+        assert!(m12.self_hosted_relays["r1"].deleted_at_ms.is_some());
+        assert!(
+            m12.self_hosted_relays["r1"].relay.access_token.is_none(),
+            "tombstoned relay access_token MUST be scrubbed"
+        );
+
+        // Policy + revision binding in sync vault AAD
+        let dek = new_random_32();
+        let sealed = seal_sync_vault(&dek, 1, SyncPolicy::HardwareOnly, 7, &m12, 5000).unwrap();
+        assert!(open_sync_vault(&dek, SyncPolicy::PivOrPassphrase, &sealed).is_err());
+        let mut tampered_rev = sealed.clone();
+        tampered_rev.revision = 8;
+        assert!(open_sync_vault(&dek, SyncPolicy::HardwareOnly, &tampered_rev).is_err());
+        assert_eq!(
+            open_sync_vault(&dek, SyncPolicy::HardwareOnly, &sealed).unwrap(),
+            m12
+        );
+
+        // Base64 rejects mid-string padding
+        assert!(decode_base64_standard("YQ==YQ==").is_err());
+        assert_eq!(decode_base64_standard(&encode_base64_standard(b"hello")).unwrap(), b"hello");
+
+        // Argon2id passphrase trimming consistency
+        let kr = build_sync_keyring(
+            1,
+            SyncPolicy::PivOrPassphrase,
+            &dek,
+            &[],
+            Some("  TrimPass#2026  "),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(unwrap_sync_dek_with_passphrase("TrimPass#2026", &kr).unwrap(), dek);
+        assert_eq!(unwrap_sync_dek_with_passphrase("  TrimPass#2026  ", &kr).unwrap(), dek);
+
+        // Rotation fails if PivOrPassphrase had passphrase slot and new_passphrase_opt is None
+        assert!(rotate_sync_dek_for_remaining_slots(&kr, &[], None, 2000).is_err());
+        let mut max_kr = kr.clone();
+        max_kr.keyring_version = u32::MAX;
+        assert!(
+            rotate_sync_dek_for_remaining_slots(&max_kr, &[], Some("AnotherPass#1"), 2000).is_err()
+        );
+    }
+
+    #[cfg(feature = "piv")]
+    #[test]
     fn two_plane_lww_and_crdt_tombstone_merge_work_and_forward_secrecy_rotates() {
+        use crate::piv::{MockPivCard, generate_p256_keypair, select_piv_applet, verify_pin};
+
         // Plane A LWW merge
         let mut p_local = SyncPrefsV2Payload::default();
         set_pref_v2_field(&mut p_local, "theme", serde_json::json!("dark"), 200);
@@ -522,6 +795,7 @@ mod tests {
                     addr: "10.0.0.5:17580".into(),
                     security_pin: Some("9988".into()),
                     host_identity_pubkey_hex: None,
+                    ..Default::default()
                 },
                 updated_at_ms: 100,
                 deleted_at_ms: Some(100), // deleted locally at 100
@@ -537,6 +811,7 @@ mod tests {
                     addr: "10.0.0.9:17580".into(),
                     security_pin: Some("1122".into()),
                     host_identity_pubkey_hex: None,
+                    ..Default::default()
                 },
                 updated_at_ms: 200,
                 deleted_at_ms: None,
@@ -544,6 +819,7 @@ mod tests {
         );
         let d_merged = merge_vault_sync_documents(&d_local, &d_remote);
         assert_eq!(d_merged.bookmarks["h1"].deleted_at_ms, Some(100));
+        assert!(d_merged.bookmarks["h1"].bookmark.security_pin.is_none());
         assert_eq!(d_merged.bookmarks["h2"].bookmark.host_name, "Home Mac");
 
         // Keyring piv_or_passphrase + rotation forward secrecy
@@ -571,8 +847,12 @@ mod tests {
         )
         .unwrap();
 
+        // Reject empty key_id
+        assert!(unwrap_sync_dek_with_piv(&mut card_primary, "", PivSlot::Slot9D, &keyring1).is_err());
+
         assert_eq!(
-            unwrap_sync_dek_with_piv(&mut card_primary, "piv_1", PivSlot::Slot9D, &keyring1).unwrap(),
+            unwrap_sync_dek_with_piv(&mut card_primary, "piv_1", PivSlot::Slot9D, &keyring1)
+                .unwrap(),
             dek1
         );
         assert_eq!(
@@ -580,8 +860,16 @@ mod tests {
             dek1
         );
 
-        let sealed_v1 = seal_sync_vault(&dek1, keyring1.keyring_version, 1, &d_merged, 1000).unwrap();
-        let reopened_v1 = open_sync_vault(&dek1, &sealed_v1).unwrap();
+        let sealed_v1 = seal_sync_vault(
+            &dek1,
+            keyring1.keyring_version,
+            keyring1.sync_policy,
+            1,
+            &d_merged,
+            1000,
+        )
+        .unwrap();
+        let reopened_v1 = open_sync_vault(&dek1, keyring1.sync_policy, &sealed_v1).unwrap();
         assert_eq!(reopened_v1, d_merged);
 
         // Revoke piv_1 -> rotate to dek2 for piv_2 only
@@ -593,9 +881,13 @@ mod tests {
         )
         .unwrap();
         assert_ne!(dek1, dek2);
-        assert!(unwrap_sync_dek_with_piv(&mut card_primary, "piv_1", PivSlot::Slot9D, &keyring2).is_err());
+        assert!(
+            unwrap_sync_dek_with_piv(&mut card_primary, "piv_1", PivSlot::Slot9D, &keyring2)
+                .is_err()
+        );
         assert_eq!(
-            unwrap_sync_dek_with_piv(&mut card_backup, "piv_2", PivSlot::Slot9D, &keyring2).unwrap(),
+            unwrap_sync_dek_with_piv(&mut card_backup, "piv_2", PivSlot::Slot9D, &keyring2)
+                .unwrap(),
             dek2
         );
     }

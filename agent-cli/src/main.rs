@@ -112,6 +112,14 @@ pub struct AgentDaemonConfig {
     /// Minimum direct LAN/P2P encryption floor (`"none"` default | `"weak"` | `"full"`).
     #[serde(default = "default_min_direct_enc")]
     pub min_direct_encryption_mode: String,
+    #[serde(default)]
+    pub wol_enabled: bool,
+    #[serde(default)]
+    pub wol_selected_macs: Vec<String>,
+    #[serde(default)]
+    pub wol_broadcast_addrs: Vec<String>,
+    #[serde(default)]
+    pub wol_bios_confirmed: bool,
 }
 
 impl Default for AgentDaemonConfig {
@@ -133,6 +141,10 @@ impl Default for AgentDaemonConfig {
             mcp_allow_file_write: false,
             run_shell_as_user: None,
             min_direct_encryption_mode: default_min_direct_enc(),
+            wol_enabled: false,
+            wol_selected_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
+            wol_bios_confirmed: false,
         }
     }
 }
@@ -161,17 +173,55 @@ impl AgentDaemonConfig {
         self.allow_port_mapping && normalize_port_mapping_scope(&self.port_mapping_scope) != "disabled"
     }
 
+    pub fn wol_registration_tuple(&self) -> (bool, Vec<String>, Vec<String>) {
+        if !self.wol_enabled || !self.wol_bios_confirmed {
+            return (false, Vec::new(), Vec::new());
+        }
+        let macs = kuku_proto::cloud::normalize_wol_mac_list(&self.wol_selected_macs);
+        if macs.is_empty() {
+            return (false, Vec::new(), Vec::new());
+        }
+        let bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&self.wol_broadcast_addrs);
+        (true, macs, bcasts)
+    }
+
     pub fn load_or_init(data_dir: &Path) -> Result<Self, String> {
         ensure_dir_0700(data_dir)?;
         let cfg_path = data_dir.join("agent_config.json");
+        let env_min_enc = std::env::var("KUKU_MIN_DIRECT_ENCRYPTION_MODE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                kuku_proto::DirectCipherMode::parse_min_floor(&v)
+                    .as_str()
+                    .to_owned()
+            });
         if let Ok(raw) = fs::read_to_string(&cfg_path)
             && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
             parsed.port_mapping_scope =
                 normalize_port_mapping_scope(&parsed.port_mapping_scope).to_owned();
+            let has_explicit_min_enc = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|o| o.contains_key("min_direct_encryption_mode"))
+                })
+                .unwrap_or(false);
+            parsed.min_direct_encryption_mode = if has_explicit_min_enc {
+                kuku_proto::DirectCipherMode::parse_min_floor(&parsed.min_direct_encryption_mode)
+                    .as_str()
+                    .to_owned()
+            } else {
+                env_min_enc.unwrap_or_else(default_min_direct_enc)
+            };
             return Ok(parsed);
         }
-        let fresh = Self::default();
+        let mut fresh = Self::default();
+        if let Some(env_floor) = env_min_enc {
+            fresh.min_direct_encryption_mode = env_floor;
+        }
         fresh.save_atomic(data_dir)?;
         Ok(fresh)
     }
@@ -903,6 +953,13 @@ impl RemoteHostBackend for HeadlessServerBackend {
             .read()
             .map(|c| kuku_proto::DirectCipherMode::parse_min_floor(&c.min_direct_encryption_mode))
             .unwrap_or(kuku_proto::DirectCipherMode::None)
+    }
+
+    fn wol_registration_config(&self) -> (bool, Vec<String>, Vec<String>) {
+        self.cfg
+            .read()
+            .map(|c| c.wol_registration_tuple())
+            .unwrap_or((false, Vec::new(), Vec::new()))
     }
 
     fn port_mapping_blocked_local_ports(&self) -> Vec<u16> {
@@ -2081,6 +2138,7 @@ fn print_usage() {
            kuku-remote-agent audit [--data-dir <dir>] [--tail <lines>]\n\
            kuku-remote-agent lterm <list|new|attach|has|kill|rename> [args] [--json]\n\
            kuku-remote-agent term -d <host:port> [--pin <code>] <list|new|has|kill|rename|exec> [args] [--json]\n\
+           kuku-remote-agent wol <status|enable|disable> [--mac <AA:BB:..>] [--broadcast <IP>] [--apply-os] [--confirm-bios] [--data-dir <dir>] [--json]\n\
            kuku-remote-agent kick-all [--data-dir <dir>]\n\
            kuku-remote-agent systemd-install [--data-dir <dir>] [--user] [--write <unit_path>]\n",
         env!("KUKU_NATIVE_BUILD_VERSION")
@@ -2569,6 +2627,9 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 "allow_remote_terminal": cfg.allow_remote_terminal,
                 "allow_port_mapping": cfg.allow_port_mapping,
                 "port_mapping_scope": cfg.sanitized_port_mapping_scope(),
+                "wol_enabled": cfg.wol_registration_tuple().0,
+                "wol_selected_macs": cfg.wol_selected_macs,
+                "wol_broadcast_addrs": cfg.wol_broadcast_addrs,
                 "mcp_allowed": cfg.mcp_allowed,
                 "mcp_scopes": {
                     "terminal_exec": cfg.mcp_allow_terminal_exec,
@@ -2704,12 +2765,186 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             Ok(())
         }
         "daemon" => run_daemon(rest, data_dir).await,
+        "wol" => run_wol_cli(rest, data_dir),
         "lterm" => run_lterm_cli(rest, data_dir),
         "term" => run_remote_term_cli(rest, data_dir).await,
         _ => {
             print_usage();
             Ok(())
         }
+    }
+}
+
+fn run_wol_cli(rest: &[String], data_dir: &Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("status");
+    let json_mode = rest.iter().any(|a| a == "--json");
+    let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+
+    match sub {
+        "status" => {
+            let report = kuku_remote::wol::inspect_local_wol_readiness(&cfg.wol_selected_macs);
+            let (effective_enabled, effective_macs, effective_bcasts) = cfg.wol_registration_tuple();
+            if json_mode {
+                let payload = serde_json::json!({
+                    "wol_enabled": effective_enabled,
+                    "wol_bios_confirmed": cfg.wol_bios_confirmed,
+                    "wol_selected_macs": effective_macs,
+                    "wol_broadcast_addrs": effective_bcasts,
+                    "readiness": report,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Wake-on-LAN Host Status: {}",
+                    if effective_enabled { "ENABLED" } else { "DISABLED" }
+                );
+                println!("  BIOS/UEFI Confirmed : {}", cfg.wol_bios_confirmed);
+                println!("  OS Readiness        : {}", report.os_ready);
+                println!(
+                    "  Selected MACs       : {}",
+                    if effective_macs.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        effective_macs.join(", ")
+                    }
+                );
+                println!("Adapters:");
+                for a in &report.adapters {
+                    println!(
+                        "  - {} [{}] mac={} link_up={} os_wol={}",
+                        a.id,
+                        if a.is_wireless { "wifi" } else { "wired" },
+                        a.mac,
+                        a.is_up,
+                        a.os_detail
+                    );
+                }
+                println!("Checks:");
+                for c in &report.checks {
+                    println!("  [{}] {}: {}", c.status.to_uppercase(), c.key, c.detail);
+                    if let Some(ref hint) = c.fix_hint {
+                        println!("         -> Fix: {hint}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        "enable" => {
+            let mut macs: Vec<String> = Vec::new();
+            let mut broadcasts: Vec<String> = Vec::new();
+            let mut confirm_bios = false;
+            let mut apply_os = false;
+            let mut idx = 1usize;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--mac" => {
+                        if idx + 1 >= rest.len() {
+                            return Err("missing value after --mac".to_owned());
+                        }
+                        macs.push(rest[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--broadcast" => {
+                        if idx + 1 >= rest.len() {
+                            return Err("missing value after --broadcast".to_owned());
+                        }
+                        broadcasts.push(rest[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--confirm-bios" => {
+                        confirm_bios = true;
+                        idx += 1;
+                    }
+                    "--apply-os" => {
+                        apply_os = true;
+                        idx += 1;
+                    }
+                    "--data-dir" => {
+                        idx += 2;
+                    }
+                    "--json" => {
+                        idx += 1;
+                    }
+                    other => {
+                        return Err(format!("unknown option for wol enable: {other}"));
+                    }
+                }
+            }
+            let initial = kuku_remote::wol::inspect_local_wol_readiness(&macs);
+            let target_macs = if macs.is_empty() {
+                initial.recommended_macs.clone()
+            } else {
+                kuku_proto::cloud::normalize_wol_mac_list(&macs)
+            };
+            if target_macs.is_empty() {
+                return Err("wol_verification_required: no eligible physical NIC MAC address found; pass --mac <AA:BB:CC:DD:EE:FF>".to_owned());
+            }
+            if apply_os {
+                let ids: Vec<String> = initial
+                    .adapters
+                    .iter()
+                    .filter(|a| target_macs.contains(&a.mac))
+                    .map(|a| a.id.clone())
+                    .collect();
+                let setup = kuku_remote::wol::apply_local_wol_os_setup(&ids, false);
+                if !setup.applied && !setup.manual_commands.is_empty() {
+                    eprintln!(
+                        "Note: OS setup incomplete ({}): {}",
+                        setup.message,
+                        setup.manual_commands.join(" ; ")
+                    );
+                }
+            }
+            let verify = kuku_remote::wol::verify_local_wol_availability(&target_macs, &broadcasts, 0);
+            if !verify.ok {
+                let reason = verify
+                    .failure_reason
+                    .unwrap_or_else(|| "wol_verification_failed".to_owned());
+                return Err(reason);
+            }
+            if !confirm_bios {
+                return Err("wol_bios_confirm_required: confirm motherboard BIOS/UEFI Wake-on-LAN & disable ErP Deep Sleep, then re-run with --confirm-bios".to_owned());
+            }
+            cfg.wol_enabled = true;
+            cfg.wol_bios_confirmed = true;
+            cfg.wol_selected_macs = verify.verified_macs.clone();
+            cfg.wol_broadcast_addrs = verify.broadcast_addrs.clone();
+            cfg.save_atomic(data_dir)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "wol_enabled": true,
+                        "wol_selected_macs": cfg.wol_selected_macs,
+                        "wol_broadcast_addrs": cfg.wol_broadcast_addrs,
+                        "packets_sent": verify.packets_sent,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Wake-on-LAN host mode ENABLED (MACs: {}, Broadcasts: {}, self-test packets: {}).",
+                    cfg.wol_selected_macs.join(", "),
+                    cfg.wol_broadcast_addrs.join(", "),
+                    verify.packets_sent
+                );
+            }
+            Ok(())
+        }
+        "disable" => {
+            cfg.wol_enabled = false;
+            cfg.save_atomic(data_dir)?;
+            if json_mode {
+                println!("{{\"wol_enabled\":false}}");
+            } else {
+                println!("Wake-on-LAN host mode DISABLED.");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown wol subcommand '{other}' (expected status|enable|disable)")),
     }
 }
 
@@ -3325,6 +3560,7 @@ fn spawn_server_cloud_mesh(
     } else {
         Vec::new()
     };
+    let (wol_enabled, wol_macs, wol_broadcast_addrs) = backend.wol_registration_config();
     let reg = MeshDeviceRegistration {
         device_id: device_id.to_owned(),
         display_name: host_name.to_owned(),
@@ -3335,8 +3571,9 @@ fn spawn_server_cloud_mesh(
         krp_port: bound_port,
         lan_addrs,
         wan_addrs: Vec::new(),
-        wol_macs: Vec::new(),
-        wol_broadcast_addrs: Vec::new(),
+        wol_enabled,
+        wol_macs,
+        wol_broadcast_addrs,
         requires_pin: backend.requires_pin(),
         targets: backend.list_targets(),
         ext: kuku_proto::KrpExtBag::new(),

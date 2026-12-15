@@ -9,7 +9,10 @@ use kuku_proto::{
     InputAckStatus, MeshNodeSummary, RemoteTargetSummary, SelfHostedRelayNode,
     StreamQualityPreset, TransportPathKind, VideoFrameAck, VideoFrameCodec,
 };
-use kuku_remote::{CloudClient, KrpRemoteClient, smart_connect_mesh_node, smart_connect_self_hosted_peer};
+use kuku_remote::{
+    CloudClient, KrpRemoteClient, SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
+    smart_connect_mesh_node_with_options, smart_connect_self_hosted_peer,
+};
 use kuku_remote_backend::RemoteAppState;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -137,6 +140,29 @@ pub enum ScaleMode {
 }
 
 #[derive(Clone)]
+struct ClientRegistryGuard {
+    clients: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<KrpRemoteClient>>>>,
+    host_id: String,
+    client: Arc<KrpRemoteClient>,
+}
+
+impl ClientRegistryGuard {
+    fn unregister(&self) {
+        if let Ok(mut g) = self.clients.lock()
+            && g.get(&self.host_id).is_some_and(|c| Arc::ptr_eq(c, &self.client))
+        {
+            g.remove(&self.host_id);
+        }
+    }
+}
+
+impl Drop for ClientRegistryGuard {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+#[derive(Clone)]
 pub struct ActiveRemoteSession {
     pub host_id: String,
     pub host_name: String,
@@ -148,6 +174,7 @@ pub struct ActiveRemoteSession {
     pub client: Arc<KrpRemoteClient>,
     pub video_buf: Arc<RemoteVideoBuffer>,
     pub stop_tx: watch::Sender<bool>,
+    registry_guard: Arc<ClientRegistryGuard>,
     pub codec_pref: CodecPref,
     pub quality_preset: StreamQualityPreset,
     pub max_fps: u32,
@@ -177,7 +204,8 @@ impl ActiveRemoteSession {
         } else {
             match self.transport_kind {
                 TransportPathKind::DirectP2p => "Direct P2P",
-                TransportPathKind::OfficialRelay | TransportPathKind::SelfHostedRelay => "Relay",
+                TransportPathKind::OfficialRelay => "Official Relay",
+                TransportPathKind::SelfHostedRelay => "Self-Hosted Relay",
             }
         }
     }
@@ -186,6 +214,7 @@ impl ActiveRemoteSession {
         let _ = self.stop_tx.send(true);
         self.client.release_held_inputs_now();
         self.client.disconnect();
+        self.registry_guard.unregister();
     }
 }
 
@@ -200,33 +229,72 @@ pub async fn connect_direct(
     if clean_addr.is_empty() {
         return Err("Host address (IP:port) is required".to_owned());
     }
+    kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
     let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let (tok, uid) = account_credentials(&backend);
+    let (tok, uid, lease_opt, piv_client_id) = account_credentials(&backend);
     let client_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let os_label = kuku_remote_backend::current_os_label();
 
-    let client = KrpRemoteClient::connect_with_account(
-        &clean_addr,
-        &client_name,
-        os_label,
-        clean_pin,
-        tok,
-        uid,
-    )
-    .await?;
+    let client = if let Some(ref cid) = piv_client_id {
+        KrpRemoteClient::connect_probe_with_handoff(
+            &clean_addr,
+            None,
+            cid,
+            &client_name,
+            clean_pin.as_deref(),
+            tok.as_deref(),
+            uid.as_deref(),
+            lease_opt.as_ref(),
+            true,
+            None,
+            15,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        KrpRemoteClient::connect_with_account(
+            &clean_addr,
+            &client_name,
+            os_label,
+            clean_pin.clone(),
+            tok,
+            uid,
+        )
+        .await?
+    };
 
     let transport_kind = client.transport_kind;
-    setup_session_after_connect(client, transport_kind, ui_port, tx).await
+    let bookmark_pin = (!client.trusted_device_enrolled)
+        .then_some(clean_pin.as_deref())
+        .flatten()
+        .map(str::to_owned);
+    let derived_code = kuku_proto::derive_peer_code(&client.host_id);
+    let session = setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
+    kuku_remote_backend::ops::record_connected_host_bookmark(
+        &backend,
+        &session.host_id,
+        &session.host_name,
+        &clean_addr,
+        Some(&derived_code),
+        bookmark_pin.as_deref(),
+        session.client.host_identity_pubkey_hex.as_deref(),
+    );
+    Ok(session)
 }
 
 pub async fn connect_mesh_node(
     node: MeshNodeSummary,
     pin: Option<String>,
+    preferred_official_node_id: Option<String>,
     backend: Arc<RemoteAppState>,
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
 ) -> Result<ActiveRemoteSession, String> {
+    kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
     let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let clean_official = preferred_official_node_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let (cloud_url, tok, uid) = {
         let g = backend
             .account
@@ -239,25 +307,75 @@ pub async fn connect_mesh_node(
         )
     };
     let cloud_client = cloud_url.as_deref().map(CloudClient::new);
+    let self_device_id = effective_local_device_id(&backend);
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
     let preferred_sh = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None);
+    let effective_uid = if cloud_client.is_none() {
+        uid.or_else(|| {
+            preferred_sh
+                .as_ref()
+                .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+        })
+    } else {
+        uid
+    };
 
-    let (client, transport_kind) = smart_connect_mesh_node(
+    let (client, transport_kind) = smart_connect_mesh_node_with_options(
         cloud_client.as_ref(),
         tok.as_deref(),
-        uid.as_deref(),
-        &backend.device_id,
+        effective_uid.as_deref(),
+        &self_device_id,
         &self_name,
         self_os,
         &node,
-        clean_pin,
+        clean_pin.clone(),
         preferred_sh.as_ref(),
+        clean_official.as_deref(),
+        false,
+        None,
         None,
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        if let Some(rest) = err.strip_prefix(SELF_HOSTED_FALLBACK_CONSENT_PREFIX) {
+            let mut parts = rest.trim_start_matches('|').splitn(2, '|');
+            let sh_label = parts.next().unwrap_or("Self-Hosted Relay");
+            let detail = parts.next().unwrap_or("unavailable");
+            format!(
+                "Self-hosted relay '{sh_label}' failed ({detail}). Switch the relay selector to Official Relay if you want to route via official nodes."
+            )
+        } else {
+            err
+        }
+    })?;
 
-    setup_session_after_connect(client, transport_kind, ui_port, tx).await
+    let derived_code = kuku_proto::derive_peer_code(&client.host_id);
+    let bm_addr = if transport_kind == TransportPathKind::DirectP2p
+        && !client.addr.trim().is_empty()
+        && !client.addr.starts_with("ws")
+        && !client.addr.starts_with("peer:")
+    {
+        client.addr.clone()
+    } else {
+        format!("peer:{derived_code}")
+    };
+    let bookmark_pin = (!client.trusted_device_enrolled)
+        .then_some(clean_pin.as_deref())
+        .flatten()
+        .map(str::to_owned);
+    let session =
+        setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
+    kuku_remote_backend::ops::record_connected_host_bookmark(
+        &backend,
+        &session.host_id,
+        &session.host_name,
+        &bm_addr,
+        Some(&derived_code),
+        bookmark_pin.as_deref(),
+        session.client.host_identity_pubkey_hex.as_deref(),
+    );
+    Ok(session)
 }
 
 pub async fn connect_self_hosted_peer(
@@ -272,7 +390,9 @@ pub async fn connect_self_hosted_peer(
     if clean_code.is_empty() {
         return Err("Peer code or host ID is required".to_owned());
     }
+    kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
     let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let self_device_id = effective_local_device_id(&backend);
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
 
@@ -281,22 +401,218 @@ pub async fn connect_self_hosted_peer(
         &clean_code,
         relay.access_token.as_deref(),
         relay.server_pubkey_hex.as_deref(),
-        &backend.device_id,
+        &self_device_id,
         &self_name,
         self_os,
-        clean_pin,
+        clean_pin.clone(),
     )
     .await?;
 
-    setup_session_after_connect(client, transport_kind, ui_port, tx).await
+    let norm_code = kuku_proto::normalize_peer_code(&clean_code);
+    let effective_code = if norm_code.len() == 9 && norm_code.chars().all(|c| c.is_ascii_digit()) {
+        norm_code
+    } else {
+        kuku_proto::derive_peer_code(&client.host_id)
+    };
+    let bm_addr = if transport_kind == TransportPathKind::DirectP2p
+        && !client.addr.trim().is_empty()
+        && !client.addr.starts_with("ws")
+        && !client.addr.starts_with("peer:")
+    {
+        client.addr.clone()
+    } else {
+        format!("peer:{effective_code}")
+    };
+    let bookmark_pin = (!client.trusted_device_enrolled)
+        .then_some(clean_pin.as_deref())
+        .flatten()
+        .map(str::to_owned);
+    let session =
+        setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
+    kuku_remote_backend::ops::record_connected_host_bookmark(
+        &backend,
+        &session.host_id,
+        &session.host_name,
+        &bm_addr,
+        Some(&effective_code),
+        bookmark_pin.as_deref(),
+        session.client.host_identity_pubkey_hex.as_deref(),
+    );
+    Ok(session)
+}
+
+async fn connect_by_peer_id(
+    bm: &kuku_remote::SavedHostBookmark,
+    peer_code: &str,
+    pin: Option<String>,
+    preferred_official_node_id: Option<String>,
+    backend: Arc<RemoteAppState>,
+    ui_port: Arc<LiteUiPort>,
+    tx: UnboundedSender<LiteMsg>,
+) -> Result<ActiveRemoteSession, String> {
+    let clean_code = kuku_proto::normalize_peer_code(peer_code);
+    if clean_code.is_empty() {
+        return Err("Peer ID is empty".to_owned());
+    }
+
+    let (cloud_url, tok) = backend
+        .account
+        .read()
+        .map(|g| (g.cloud_url.clone(), g.access_token.clone()))
+        .unwrap_or((None, None));
+    if let (Some(c_url), Some(c_tok)) = (
+        cloud_url.filter(|s| !s.trim().is_empty()),
+        tok.filter(|s| !s.trim().is_empty()),
+    ) {
+        let cloud_client = CloudClient::new(&c_url);
+        if let Ok(matched) = cloud_client.resolve_mesh_peer(&c_tok, &clean_code).await {
+            return connect_mesh_node(
+                matched,
+                pin,
+                preferred_official_node_id,
+                backend,
+                ui_port,
+                tx,
+            )
+            .await;
+        }
+    }
+
+    if let Some(relay) = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None)
+        .or_else(|| {
+            kuku_remote_backend::ops::list_self_hosted_relays(&backend)
+                .into_iter()
+                .next()
+        })
+    {
+        return connect_self_hosted_peer(relay, clean_code, pin, backend, ui_port, tx).await;
+    }
+
+    let hints: Vec<String> = [bm.addr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty() && !s.starts_with("peer:"))
+        .map(str::to_owned)
+        .collect();
+    let lan_peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+        kuku_proto::DEFAULT_DISCOVERY_UDP_PORT,
+        600,
+        &hints,
+    )
+    .await;
+    let host_id_hint = bm.host_id.trim();
+    if let Some(p) = lan_peers.into_iter().find(|p| {
+        kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code
+            || (!host_id_hint.is_empty() && p.beacon.host_id == host_id_hint)
+    }) {
+        return connect_direct(p.addr, pin, backend, ui_port, tx).await;
+    }
+
+    Err("No signed-in cloud account, self-hosted relay, or LAN peer found for this Peer ID".to_owned())
+}
+
+pub async fn connect_bookmark(
+    bm: kuku_remote::SavedHostBookmark,
+    preferred_official_node_id: Option<String>,
+    backend: Arc<RemoteAppState>,
+    ui_port: Arc<LiteUiPort>,
+    tx: UnboundedSender<LiteMsg>,
+) -> Result<ActiveRemoteSession, String> {
+    let pin = bm
+        .security_pin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let peer_code = bm
+        .peer_code
+        .as_deref()
+        .map(kuku_proto::normalize_peer_code)
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            bm.addr
+                .trim()
+                .strip_prefix("peer:")
+                .map(kuku_proto::normalize_peer_code)
+                .filter(|c| !c.is_empty())
+        })
+        .or_else(|| {
+            let hid = bm.host_id.trim();
+            (!hid.is_empty() && !hid.starts_with("direct-") && !hid.starts_with("peer-"))
+                .then(|| kuku_proto::derive_peer_code(hid))
+        });
+
+    let clean_addr = bm.addr.trim();
+    if clean_addr.starts_with("peer:") || clean_addr.is_empty() {
+        let code = peer_code.ok_or_else(|| "Bookmark has no Peer ID or address".to_owned())?;
+        return connect_by_peer_id(
+            &bm,
+            &code,
+            pin,
+            preferred_official_node_id,
+            backend,
+            ui_port,
+            tx,
+        )
+        .await;
+    }
+
+    match connect_direct(
+        clean_addr.to_owned(),
+        pin.clone(),
+        Arc::clone(&backend),
+        Arc::clone(&ui_port),
+        tx.clone(),
+    )
+    .await
+    {
+        Ok(session) => Ok(session),
+        Err(direct_err) => {
+            if let Some(code) = peer_code {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "lite.remote",
+                    &format!(
+                        "bookmark direct connect to {clean_addr} failed ({direct_err}); falling back to peer_code={code}"
+                    ),
+                );
+                match connect_by_peer_id(
+                    &bm,
+                    &code,
+                    pin,
+                    preferred_official_node_id,
+                    backend,
+                    ui_port,
+                    tx,
+                )
+                .await
+                {
+                    Ok(session) => Ok(session),
+                    Err(peer_err) => Err(format!("{direct_err} (Peer ID fallback: {peer_err})")),
+                }
+            } else {
+                Err(direct_err)
+            }
+        }
+    }
 }
 
 async fn setup_session_after_connect(
     client: Arc<KrpRemoteClient>,
     transport_kind: TransportPathKind,
+    backend: &Arc<RemoteAppState>,
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
 ) -> Result<ActiveRemoteSession, String> {
+    let host_id = client.host_id.clone();
+    if let Ok(mut g) = backend.clients.lock() {
+        g.insert(host_id.clone(), Arc::clone(&client));
+    }
+    let registry_guard = Arc::new(ClientRegistryGuard {
+        clients: Arc::clone(&backend.clients),
+        host_id,
+        client: Arc::clone(&client),
+    });
+
     let targets = client
         .targets
         .read()
@@ -350,6 +666,7 @@ async fn setup_session_after_connect(
         client,
         video_buf,
         stop_tx,
+        registry_guard,
         codec_pref,
         quality_preset,
         max_fps,
@@ -365,17 +682,41 @@ async fn setup_session_after_connect(
     Ok(session)
 }
 
-fn account_credentials(backend: &RemoteAppState) -> (Option<String>, Option<String>) {
+fn effective_local_device_id(backend: &RemoteAppState) -> String {
+    if let Ok(acc) = backend.account.read()
+        && acc.signed_in
+        && acc.trust_mode == "piv_portable"
+        && !acc.device_id.trim().is_empty()
+    {
+        return acc.device_id.trim().to_owned();
+    }
+    backend.device_id.clone()
+}
+
+type DirectAccountCredentials = (
+    Option<String>,
+    Option<String>,
+    Option<kuku_proto::DeviceMeshLease>,
+    Option<String>,
+);
+
+fn account_credentials(backend: &RemoteAppState) -> DirectAccountCredentials {
     backend
         .account
         .read()
         .map(|g| {
+            let piv_client_id = (g.signed_in
+                && g.trust_mode == "piv_portable"
+                && !g.device_id.trim().is_empty())
+            .then(|| g.device_id.trim().to_owned());
             (
                 g.access_token.clone(),
                 g.lease.as_ref().map(|l| l.user_id.clone()),
+                g.lease.clone(),
+                piv_client_id,
             )
         })
-        .unwrap_or((None, None))
+        .unwrap_or((None, None, None, None))
 }
 
 enum DecodeJob {

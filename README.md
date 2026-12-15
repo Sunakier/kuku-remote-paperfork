@@ -7,7 +7,7 @@
 
 **English** | [简体中文](./README.zh-CN.md) | [Website](https://remote.kukuvm.com) | [China Mirror](https://yc.kukuvm.com) | [Web Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security](./SECURITY.md)
 
-**KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.31 Linux) in the fleet.
+**KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.28 Linux) in the fleet.
 
 Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) is built from this repository on GitHub-hosted runners and carries a **GitHub Artifact Attestation** you can verify.
 
@@ -39,7 +39,7 @@ Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-rem
 | Edition | Runs on | Control others | Be controlled | Choose it when… |
 |---|---|:---:|:---:|---|
 | **KuKu Remote** (full, Tauri 2 + React) | Windows 10/11, macOS 12.3+, Linux x64/ARM64 | ✅ | ✅ | You want everything: Bento workbench, screen wall, terminal, file transfer, toolbox, wireless second display |
-| **KuKu Remote Lite** (pure-CPU `cpui`, no WebView) | Windows 7 SP1–11, macOS 11+, Linux glibc ≥ 2.31 (Ubuntu 20.04, Kylin V10, UOS) | ✅ | ✅ | Old or locked-down machines, no WebView2/WebKitGTK, minimal footprint |
+| **KuKu Remote Lite** (pure-CPU `cpui`, no WebView) | Windows 7 SP1–11, macOS 11+, Linux glibc ≥ 2.28 (UOS 20, Kylin V10 SP1, Debian 10+, Ubuntu 20.04+) | ✅ | ✅ | Old or locked-down machines, no WebView2/WebKitGTK, minimal footprint |
 | **Android** (`full` / `controller` / `agent`) | Android 10+ arm64 | ✅ | ✅ | Phone-to-PC control, or rootless phone hosting with 10-finger touch |
 | **iOS / iPadOS** | iOS 14+ | ✅ | Screen share only | iPhone/iPad controller with Magic Keyboard, Split View & widgets |
 | **Web Controller** | Any modern browser ([web-remote.kukuvm.com](https://web-remote.kukuvm.com)) | ✅ | — | Zero install on a borrowed or managed computer |
@@ -177,7 +177,7 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
 |---|---|
 | Windows | Windows 7 SP1 – Windows 11 x64 (also Server 2008 R2+), no WebView2 |
 | macOS | macOS 11 Big Sur+, Apple Silicon and Intel |
-| Linux | x64 / ARM64 with glibc ≥ 2.31 — Ubuntu 20.04, Debian 11, Kylin V10, UOS; no GTK / WebKitGTK |
+| Linux | x64 / ARM64 with glibc ≥ 2.28 — UOS 20, Kylin V10 SP1, Debian 10+, Ubuntu 20.04+; no GTK / WebKitGTK |
 
 <table>
   <tr>
@@ -248,7 +248,7 @@ Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-r
 | Linux ARM64 | `KuKu-Remote-linux-aarch64.AppImage` / `KuKu-Remote-linux-arm64.deb` | Controller and host |
 | **Lite** — Windows 7 SP1+ x64 | `KuKu-Remote-Lite-windows-x64.exe` | Single executable, no WebView2 |
 | **Lite** — macOS 11+ | `KuKu-Remote-Lite-<ver>-arm64.dmg` / `KuKu-Remote-Lite-<ver>-x64.dmg` (+ `.tar.gz`) | Apple Silicon / Intel |
-| **Lite** — Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb` (+ `.tar.gz`) | glibc ≥ 2.31, Kylin V10 / UOS |
+| **Lite** — Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb` (+ `.tar.gz`) | glibc ≥ 2.28, UOS 20 / Kylin V10 SP1 |
 | Headless agent | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | Static daemon for terminal, files and MCP |
 | CLI | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` and `kuku mcp stdio` |
 | Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md) |

@@ -71,6 +71,7 @@ data class EncodedAndroidH264Frame(
 class KukuMediaProjectionService : Service() {
 
     private var projection: MediaProjection? = null
+    private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var mediaCodec: MediaCodec? = null
@@ -218,12 +219,16 @@ class KukuMediaProjectionService : Service() {
         captureHandler = handler
         activeService = this
 
-        mediaProjection.registerCallback(object : MediaProjection.Callback() {
+        val callback = object : MediaProjection.Callback() {
             override fun onStop() {
+                if (projection !== mediaProjection) return
                 KukuAccessibilityService.triggerEmergencyDisconnect("media_projection_stopped")
+                stopCaptureInternal()
                 stopSelf()
             }
-        }, handler)
+        }
+        mediaProjectionCallback = callback
+        mediaProjection.registerCallback(callback, handler)
 
         val surface = setupActiveCaptureSurface(currentWidth, currentHeight, preferH264.get())
             ?: run {
@@ -281,6 +286,7 @@ class KukuMediaProjectionService : Service() {
     private fun ensureAudioPlaybackCaptureStarted() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         if (!capturing.get()) return
+        if (KukuAccessibilityService.activeSessionCount() <= 0) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -815,6 +821,22 @@ class KukuMediaProjectionService : Service() {
         h264Active.set(false)
     }
 
+    private fun stopAudioPlaybackCaptureOnly() {
+        synchronized(audioStateLock) {
+            audioActive.set(false)
+            audioRecord?.let { rec ->
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
+            audioRecord = null
+            audioCaptureThread?.interrupt()
+            audioCaptureThread = null
+        }
+        synchronized(audioLock) {
+            audioQueue.clear()
+        }
+    }
+
     private fun stopCaptureInternal() {
         capturing.set(false)
         pushNativeAgentStatus(false)
@@ -826,28 +848,23 @@ class KukuMediaProjectionService : Service() {
         displayListener = null
         runCatching { virtualDisplay?.surface = null }
         stopEncoderAndReaderOnly()
-        synchronized(audioStateLock) {
-            audioActive.set(false)
-            audioRecord?.let { rec ->
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-            }
-            audioRecord = null
-            audioCaptureThread = null
-        }
+        stopAudioPlaybackCaptureOnly()
         virtualDisplay?.release()
         virtualDisplay = null
-        runCatching { projection?.stop() }
+        val prevProjection = projection
+        val prevCallback = mediaProjectionCallback
         projection = null
+        mediaProjectionCallback = null
+        if (prevProjection != null && prevCallback != null) {
+            runCatching { prevProjection.unregisterCallback(prevCallback) }
+        }
+        runCatching { prevProjection?.stop() }
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
         cachedLatestIdr = null
         synchronized(h264Lock) {
             h264Queue.clear()
-        }
-        synchronized(audioLock) {
-            audioQueue.clear()
         }
         if (activeService === this) {
             activeService = null
@@ -1104,6 +1121,10 @@ class KukuMediaProjectionService : Service() {
         if (!capturing.get()) return
         if (activeCount > 0) {
             ensureAudioPlaybackCaptureStarted()
+        } else {
+            // Release idle AudioRecord when 0 controllers are connected, while keeping
+            // MediaProjection + VirtualDisplay alive so Android 14+ single-use token persists.
+            stopAudioPlaybackCaptureOnly()
         }
         val sig = "$activeCount|${peerLabel.trim()}"
         if (sig == lastNotifiedSig) return

@@ -414,9 +414,14 @@ pub struct KrpUdpCipher {
     pub session_id: u64,
     tx_seq: AtomicU64,
     replay_guard: Mutex<ReplayWindow>,
+    /// Isolated anti-replay window for unauthenticated `b"KC"` packets so forged clear sequence
+    /// numbers can NEVER poison authenticated `b"KU"` / `b"KW"` replay state or liveness.
+    clear_replay_guard: Mutex<ReplayWindow>,
     mode: std::sync::atomic::AtomicU8,
     relay_locked: bool,
 }
+
+const MAX_CLEAR_UDP_FORWARD_JUMP: u64 = 65_536;
 
 #[derive(Default)]
 struct ReplayWindow {
@@ -426,6 +431,16 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
+    fn check_and_accept_bounded(&mut self, seq: u64, max_forward_jump: u64) -> Option<bool> {
+        if !self.initialized {
+            if seq > max_forward_jump {
+                return None;
+            }
+        } else if seq > self.highest_seq && (seq - self.highest_seq) > max_forward_jump {
+            return None;
+        }
+        self.check_and_accept_detailed(seq)
+    }
     /// Validates `seq` against the 512-packet sliding anti-replay bitmap.
     /// Returns `Some(true)` when `seq` strictly advances `highest_seq` (`seq > prev_highest_seq`),
     /// `Some(false)` when `seq` is an unseen out-of-order packet within the window, or `None` on replay/stale.
@@ -496,6 +511,7 @@ impl KrpUdpCipher {
             session_id: session_id_from_key(key),
             tx_seq: AtomicU64::new(1),
             replay_guard: Mutex::new(ReplayWindow::default()),
+            clear_replay_guard: Mutex::new(ReplayWindow::default()),
             mode: std::sync::atomic::AtomicU8::new(encode_udp_cipher_mode(effective_mode)),
             relay_locked,
         })
@@ -711,16 +727,25 @@ impl KrpUdpCipher {
             if opened_prefix_len != prefix_len {
                 return None;
             }
-            if total_len > prefix_len {
-                packet.copy_within(
-                    sealed_prefix_end..WEAK_UDP_WIRE_HDR_LEN + total_len + TAG_LEN,
-                    WEAK_UDP_WIRE_HDR_LEN + prefix_len,
-                );
-            }
             let is_newest_seq = match self.replay_guard.lock() {
                 Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
                 Err(_) => return None,
             };
+            if total_len > prefix_len {
+                // Shift <= 64B decrypted prefix forward over the 16B tag instead of shifting the
+                // ~900B unencrypted tail backward (~14x less memcpy per UDP datagram).
+                packet.copy_within(
+                    WEAK_UDP_WIRE_HDR_LEN..WEAK_UDP_WIRE_HDR_LEN + prefix_len,
+                    WEAK_UDP_WIRE_HDR_LEN + TAG_LEN,
+                );
+                return Some((
+                    kind,
+                    &packet[WEAK_UDP_WIRE_HDR_LEN + TAG_LEN
+                        ..WEAK_UDP_WIRE_HDR_LEN + TAG_LEN + total_len],
+                    seq,
+                    is_newest_seq,
+                ));
+            }
             return Some((
                 kind,
                 &packet[WEAK_UDP_WIRE_HDR_LEN..WEAK_UDP_WIRE_HDR_LEN + total_len],
@@ -737,8 +762,8 @@ impl KrpUdpCipher {
             {
                 return None;
             }
-            let is_newest_seq = match self.replay_guard.lock() {
-                Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
+            let is_newest_seq = match self.clear_replay_guard.lock() {
+                Ok(mut rw) => rw.check_and_accept_bounded(seq, MAX_CLEAR_UDP_FORWARD_JUMP)?,
                 Err(_) => return None,
             };
             return Some((kind, &packet[WIRE_HDR_LEN..], seq, is_newest_seq));
@@ -1612,6 +1637,7 @@ struct HostUdpSessionSlot {
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
     srtt_ms: std::sync::atomic::AtomicU32,
+    warned_frag_cap: std::sync::atomic::AtomicBool,
 }
 
 impl HostUdpSessionSlot {
@@ -1836,6 +1862,7 @@ static NEXT_CLIENT_STREAM_REG_ID: AtomicU64 = AtomicU64::new(1);
 pub struct HostUdpMux {
     socket: Arc<UdpSocket>,
     socket_v6: Option<Arc<UdpSocket>>,
+    actual_udp_sndbuf: usize,
     is_wildcard_listener: bool,
     pinned_v4_if: Arc<Mutex<Option<u32>>>,
     pinned_v6_if: Arc<Mutex<Option<u32>>>,
@@ -1999,10 +2026,26 @@ impl HostUdpSessionHandle {
             )
         };
         let Some(dgrams) = dgrams_opt else {
+            let total_chunks = encoded.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
+            if total_chunks > MAX_VIDEO_FRAGS_PER_FRAME as usize
+                && !self.slot.warned_frag_cap.swap(true, Ordering::Relaxed)
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "net.udp",
+                    &format!(
+                        "UDP frame ({} B, {total_chunks} frags) exceeds MAX_VIDEO_FRAGS_PER_FRAME={MAX_VIDEO_FRAGS_PER_FRAME}; falling back to TCP",
+                        encoded.len()
+                    ),
+                );
+            }
             return false;
         };
         let total_dgrams = dgrams.len();
-        if total_dgrams <= 20 {
+        let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
+        let actual_sndbuf = self.mux.actual_udp_sndbuf;
+        let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
+        if total_dgrams <= 20 && !exceeds_sndbuf_half {
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
                 if idx > 0 && idx % 16 == 0 {
@@ -2016,14 +2059,21 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB), gating the
-            // aggressive `<= 5ms` / `96 Mbps` LAN profile strictly on `is_lan_peer && srtt_ms < 15`.
-            // Higher-RTT LANs (`srtt_ms >= 15`, e.g. 38ms multi-NIC/Wi-Fi) use smooth `25..=45ms`
-            // WAN pacing so IDR bursts never overflow OS/Wi-Fi queues.
+            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB or exceeding
+            // half of the kernel-granted UDP SO_SNDBUF), gating the aggressive `<= 5ms` / `96 Mbps`
+            // LAN profile strictly on `is_lan_peer && srtt_ms < 15 && !exceeds_sndbuf_half`.
+            // Higher-RTT LANs (`srtt_ms >= 15`) and bursts exceeding half of Linux `wmem_max` use
+            // smooth `25..=45ms` pacing so IDR bursts never tail-drop in OS/Wi-Fi queues.
             let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
-            let (pace_us, max_pace_budget) =
-                compute_udp_pacing_params(is_lan_peer, srtt_ms, cur_bps, total_dgrams);
+            let (pace_us, max_pace_budget) = compute_udp_pacing_params_for_sndbuf(
+                is_lan_peer,
+                srtt_ms,
+                cur_bps,
+                total_dgrams,
+                burst_wire_bytes,
+                actual_sndbuf,
+            );
             let pace_started = Instant::now();
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
@@ -2043,15 +2093,39 @@ impl HostUdpSessionHandle {
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_udp_pacing_params(
     is_lan_peer: bool,
     srtt_ms: u32,
     cur_bps: u32,
     total_dgrams: usize,
 ) -> (u64, Duration) {
-    let low_rtt_lan = is_lan_peer && srtt_ms < 15;
+    compute_udp_pacing_params_for_sndbuf(
+        is_lan_peer,
+        srtt_ms,
+        cur_bps,
+        total_dgrams,
+        total_dgrams.saturating_mul(MAX_UDP_VIDEO_CHUNK),
+        4 * 1024 * 1024,
+    )
+}
+
+#[inline]
+fn compute_udp_pacing_params_for_sndbuf(
+    is_lan_peer: bool,
+    srtt_ms: u32,
+    cur_bps: u32,
+    total_dgrams: usize,
+    burst_wire_bytes: usize,
+    actual_udp_sndbuf: usize,
+) -> (u64, Duration) {
+    let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
+    let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
+    let low_rtt_lan = is_lan_peer && srtt_ms < 15 && !exceeds_sndbuf_half;
     let pace_bps = if low_rtt_lan {
         96_000_000u64
+    } else if is_lan_peer && srtt_ms < 15 {
+        (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
         (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
     };
@@ -2067,14 +2141,24 @@ fn compute_udp_pacing_params(
 }
 
 pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
+    let _ = tune_udp_socket_buffers_with_sndbuf(sock);
+}
+
+fn tune_udp_socket_buffers_with_sndbuf(sock: &std::net::UdpSocket) -> usize {
+    const DEFAULT_LINUX_UDP_SNDBUF_FLOOR: usize = 212_992;
     let sock_ref = socket2::SockRef::from(sock);
     crate::discovery::disable_windows_udp_connreset_raw(&sock_ref);
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    let actual_sndbuf = sock_ref
+        .send_buffer_size()
+        .unwrap_or(DEFAULT_LINUX_UDP_SNDBUF_FLOOR)
+        .max(65_536);
     // Mark DSCP AF41 (`0x88`) so OS & Wi-Fi 802.11e WMM place KuKu media in the low-latency `AC_VI` queue
     if !crate::p2p_config::is_relay_dscp_disabled() {
         let _ = sock_ref.set_tos_v4(0x88);
     }
+    actual_sndbuf
 }
 
 fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
@@ -2199,7 +2283,7 @@ impl HostUdpMux {
         let std_sock = std::net::UdpSocket::bind((tcp_bind_ip, preferred_port))
             .or_else(|_| std::net::UdpSocket::bind((tcp_bind_ip, 0)))
             .ok()?;
-        tune_udp_socket_buffers(&std_sock);
+        let actual_udp_sndbuf = tune_udp_socket_buffers_with_sndbuf(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
         let sock = Arc::new(UdpSocket::from_std(std_sock).ok()?);
@@ -2234,6 +2318,7 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: sock,
             socket_v6,
+            actual_udp_sndbuf,
             is_wildcard_listener,
             pinned_v4_if,
             pinned_v6_if,
@@ -2896,7 +2981,7 @@ impl HostUdpMux {
                 }
             }
         };
-        tune_udp_socket_buffers(&std_sock);
+        let actual_udp_sndbuf = tune_udp_socket_buffers_with_sndbuf(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
         let sock = UdpSocket::from_std(std_sock).ok()?;
@@ -2907,6 +2992,7 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             socket_v6: None,
+            actual_udp_sndbuf,
             is_wildcard_listener: false,
             pinned_v4_if: Arc::new(Mutex::new(None)),
             pinned_v6_if: Arc::new(Mutex::new(None)),
@@ -3286,6 +3372,7 @@ impl HostUdpMux {
             rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
             srtt_ms: std::sync::atomic::AtomicU32::new(0),
+            warned_frag_cap: std::sync::atomic::AtomicBool::new(false),
         });
         if let Ok(mut map) = self.sessions.lock() {
             if map.len() >= 128 {
@@ -3505,6 +3592,18 @@ pub fn open_host_datagram_in_place<'a>(
     packet: &'a mut [u8],
 ) -> Option<(u8, &'a [u8])> {
     cipher.open_datagram_in_place(DIR_HOST_TO_CLIENT, packet)
+}
+
+/// Like [`open_host_datagram_in_place`], but also returns `is_authenticated == true` iff the
+/// packet carried a Poly1305 AEAD tag (`b"KU"` or `b"KW"`), preventing unauthenticated `b"KC"`
+/// packets from spoofing UDP liveness or forcing transport activation.
+pub fn open_host_datagram_in_place_with_auth<'a>(
+    cipher: &KrpUdpCipher,
+    packet: &'a mut [u8],
+) -> Option<(u8, &'a [u8], bool)> {
+    let is_authenticated = packet.len() >= 2 && packet[0..2] != KRP_UDP_CLEAR_MAGIC;
+    let (kind, plain) = cipher.open_datagram_in_place(DIR_HOST_TO_CLIENT, packet)?;
+    Some((kind, plain, is_authenticated))
 }
 
 #[cfg(test)]
@@ -4241,6 +4340,13 @@ mod tests {
             "38ms RTT LAN must use smooth WAN-style pacing (25..=45ms), got {budget_hi_rtt:?}"
         );
         assert!(pace_hi_rtt >= 250);
+
+        // On Linux with default `wmem_max=212992`, a 220 KiB IDR burst (> actual_udp_sndbuf/2)
+        // must engage smooth 25..=45ms micro-pacing even when srtt_ms < 15.
+        let (pace_sndbuf, budget_sndbuf) =
+            compute_udp_pacing_params_for_sndbuf(true, 2, 24_000_000, 200, 220 * 1024, 212_992);
+        assert!(budget_sndbuf >= Duration::from_millis(25));
+        assert!(pace_sndbuf >= 250);
     }
 
     #[test]
@@ -4306,5 +4412,72 @@ mod tests {
             .unwrap();
         assert_eq!(kind2, UDP_PKT_VIDEO_FRAG);
         assert_eq!(opened2, media_plain.as_slice());
+    }
+
+    #[test]
+    fn udp_weak_and_clear_rx_shift_and_isolated_bounded_replay_guard() {
+        let (key, _sid, _) = generate_udp_session_key();
+        let host_tx =
+            KrpUdpCipher::new_with_mode(&key, kuku_proto::DirectCipherMode::Weak, false).unwrap();
+        let ctrl_rx =
+            KrpUdpCipher::new_with_mode(&key, kuku_proto::DirectCipherMode::Weak, false).unwrap();
+
+        // Test b"KW" in-place prefix shift for <64B, ==64B, and >64B payloads + auth tier flag.
+        for sz in [17usize, 64usize, 180usize] {
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+            let mut pkt = host_tx
+                .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &payload)
+                .unwrap();
+            assert_eq!(&pkt[0..2], &KRP_UDP_WEAK_MAGIC);
+            let (kind, plain, is_auth) =
+                open_host_datagram_in_place_with_auth(&ctrl_rx, &mut pkt).unwrap();
+            assert_eq!(kind, UDP_PKT_VIDEO_FRAG);
+            assert!(is_auth);
+            assert_eq!(plain, payload.as_slice());
+        }
+
+        // Also test C2H b"KU" full auth tier reporting and direct None clear auth tier reporting.
+        host_tx
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        ctrl_rx
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        let mut kc1 = host_tx
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &[9, 8, 7, 6])
+            .unwrap();
+        let (_, plain1, is_auth1) =
+            open_host_datagram_in_place_with_auth(&ctrl_rx, &mut kc1).unwrap();
+        assert!(!is_auth1);
+        assert_eq!(plain1, &[9, 8, 7, 6]);
+
+        // Spoofed b"KC" packet with huge forward seq jump (> MAX_CLEAR_UDP_FORWARD_JUMP = 65_536)
+        // MUST be rejected and MUST NOT poison subsequent b"KC" or b"KU" packets.
+        let mut spoofed = host_tx
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &[1, 2, 3, 4])
+            .unwrap();
+        let cur_seq = u64::from_le_bytes(spoofed[12..20].try_into().unwrap());
+        spoofed[12..20].copy_from_slice(&(cur_seq + 100_000).to_le_bytes());
+        assert!(open_host_datagram_in_place_with_auth(&ctrl_rx, &mut spoofed).is_none());
+
+        // Bounded jump (<= 65_536) is accepted, and an authentic b"KU" packet still passes cleanly.
+        let mut bounded = host_tx
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &[5, 6, 7, 8])
+            .unwrap();
+        bounded[12..20].copy_from_slice(&(cur_seq + 1000).to_le_bytes());
+        let (_, plain_b, is_auth_b) =
+            open_host_datagram_in_place_with_auth(&ctrl_rx, &mut bounded).unwrap();
+        assert!(!is_auth_b);
+        assert_eq!(plain_b, &[5, 6, 7, 8]);
+
+        let mut ku_pkt = host_tx
+            .seal_media_datagram(UDP_PKT_CTRL_INPUT, DIR_HOST_TO_CLIENT, &[0xCA, 0xFE])
+            .unwrap();
+        assert_eq!(&ku_pkt[0..2], &KRP_UDP_MAGIC);
+        let (kind_ku, plain_ku, is_auth_ku) =
+            open_host_datagram_in_place_with_auth(&ctrl_rx, &mut ku_pkt).unwrap();
+        assert_eq!(kind_ku, UDP_PKT_CTRL_INPUT);
+        assert!(is_auth_ku);
+        assert_eq!(plain_ku, &[0xCA, 0xFE]);
     }
 }

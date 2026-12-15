@@ -812,8 +812,10 @@ async fn try_refresh_qr_access_token(
             )
         })
         .unwrap_or_else(|_| ("trusted".into(), 30, None, false, None));
-    let is_temp = cur_trust == "temporary";
-    if !is_temp {
+    let is_ephemeral = cur_trust == "temporary"
+        || cur_trust == "piv_portable"
+        || kuku_remote::portable::is_portable_mode();
+    if !is_ephemeral {
         let _ = kuku_remote::save_cloud_session(
             &state.data_dir,
             &kuku_remote::PersistedCloudSession {
@@ -823,7 +825,10 @@ async fn try_refresh_qr_access_token(
                 lease: res.lease.clone(),
             },
         );
+    } else {
+        kuku_remote::clear_cloud_session(&state.data_dir);
     }
+    let is_temp = is_ephemeral;
     let updated = AccountSessionView {
         signed_in: true,
         email: Some(res.email),
@@ -1213,6 +1218,7 @@ pub async fn confirm_qr_login_from_mobile(
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
+                    wol_enabled: false,
                     wol_macs: Vec::new(),
                     wol_broadcast_addrs: Vec::new(),
                     requires_pin: false,

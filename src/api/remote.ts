@@ -27,6 +27,9 @@ import type {
   LocalCrashPendingReport,
   LocalDropExpandedFile,
   LocalPackagePreview,
+  LocalWolOsSetupResult,
+  LocalWolReadinessReport,
+  LocalWolVerifyResult,
   MeshNodeSummary,
   NetworkProxyMode,
   NetworkProxySettingsView,
@@ -1690,6 +1693,69 @@ export const remoteApi = {
       mcpAllowFileWrite: opts.mcpAllowFileWrite ?? null,
       mcpAllowScreenCapture: opts.mcpAllowScreenCapture ?? null,
       mcpAllowGuiInput: opts.mcpAllowGuiInput ?? null,
+    });
+  },
+
+  inspectLocalWolReadiness(selectedMacs?: string[] | null): Promise<LocalWolReadinessReport> {
+    if (README_DEMO_MODE || !hasNativeRuntime()) {
+      return Promise.resolve({
+        platform: "web",
+        supported: false,
+        can_auto_configure_os: false,
+        fast_startup_enabled: null,
+        macos_womp_enabled: null,
+        adapters: [],
+        checks: [],
+        os_ready: false,
+        recommended_macs: [],
+        recommended_broadcast_addrs: [],
+      });
+    }
+    return invoke<LocalWolReadinessReport>("inspect_local_wol_readiness", {
+      selectedMacs: selectedMacs ?? null,
+    });
+  },
+
+  applyLocalWolOsSetup(opts: {
+    adapterIds: string[];
+    disableFastStartup?: boolean;
+  }): Promise<LocalWolOsSetupResult> {
+    if (README_DEMO_MODE || !hasNativeRuntime()) {
+      return Promise.reject(new Error("WoL host configuration requires native desktop client"));
+    }
+    return invoke<LocalWolOsSetupResult>("apply_local_wol_os_setup", {
+      adapterIds: opts.adapterIds,
+      disableFastStartup: opts.disableFastStartup ?? true,
+    });
+  },
+
+  verifyLocalWolAvailability(opts: {
+    selectedMacs: string[];
+    broadcastAddrs?: string[];
+  }): Promise<LocalWolVerifyResult> {
+    if (README_DEMO_MODE || !hasNativeRuntime()) {
+      return Promise.reject(new Error("WoL host verification requires native desktop client"));
+    }
+    return invoke<LocalWolVerifyResult>("verify_local_wol_availability", {
+      selectedMacs: opts.selectedMacs,
+      broadcastAddrs: opts.broadcastAddrs ?? null,
+    });
+  },
+
+  setAgentWolConfig(opts: {
+    enabled: boolean;
+    selectedMacs: string[];
+    broadcastAddrs: string[];
+    biosConfirmed: boolean;
+  }): Promise<AgentHostStatusView> {
+    if (README_DEMO_MODE || !hasNativeRuntime()) {
+      return Promise.reject(new Error("WoL host configuration requires native desktop client"));
+    }
+    return invoke<AgentHostStatusView>("set_agent_wol_config", {
+      enabled: opts.enabled,
+      selectedMacs: opts.selectedMacs,
+      broadcastAddrs: opts.broadcastAddrs,
+      biosConfirmed: opts.biosConfirmed,
     });
   },
 
@@ -3534,6 +3600,61 @@ export function confirmHotUiHealthy(version: string): Promise<void> {
 
 export function reportHotUiBootFailure(version: string, reason: string): Promise<void> {
   return invoke<void>("report_hot_ui_boot_failure", { version, reason });
+}
+
+export function confirmAppBootHealthy(): Promise<void> {
+  return invoke<void>("confirm_app_boot_healthy");
+}
+
+export function getOtaRollbackStatus(): Promise<import("../types/remote").OtaRollbackStatusView> {
+  return invoke<import("../types/remote").OtaRollbackStatusView>("get_ota_rollback_status");
+}
+
+export function rollbackLastHotUpdate(
+  feedback?: import("../types/remote").RollbackFeedbackInput | null
+): Promise<string> {
+  return invoke<string>("rollback_last_hot_update", {
+    feedback: feedback ?? null,
+  });
+}
+
+export function flushPendingRollbackFeedback(): Promise<
+  import("../types/remote").CloudFeedbackSubmitResponse | null
+> {
+  return invoke<import("../types/remote").CloudFeedbackSubmitResponse | null>(
+    "flush_pending_rollback_feedback"
+  );
+}
+
+export function submitAutoRollbackFeedback(
+  input: import("../types/remote").RollbackFeedbackInput
+): Promise<import("../types/remote").CloudFeedbackSubmitResponse> {
+  return invoke<import("../types/remote").CloudFeedbackSubmitResponse>(
+    "submit_auto_rollback_feedback",
+    { input }
+  );
+}
+
+export function dismissAutoRollbackNotice(): Promise<void> {
+  return invoke<void>("dismiss_auto_rollback_notice");
+}
+
+export function persistRollbackFeedbackTicketReceipt(
+  resp: import("../types/remote").CloudFeedbackSubmitResponse | null | undefined
+): void {
+  if (!resp || !resp.feedback_id || !resp.lookup_token || typeof window === "undefined") return;
+  try {
+    const key = "kuku_remote_feedback_tickets_v1";
+    const raw = window.localStorage.getItem(key);
+    const list: Array<{ feedback_id: string; lookup_token: string }> = raw ? JSON.parse(raw) : [];
+    const next = [
+      { feedback_id: resp.feedback_id, lookup_token: resp.lookup_token },
+      ...(Array.isArray(list) ? list.filter((t) => t?.feedback_id !== resp.feedback_id) : []),
+    ].slice(0, 60);
+    window.localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function triggerHapticSafe(kind: "light" | "medium" | "rigid" = "light"): void {

@@ -20,8 +20,8 @@ mod video_decoder;
 use std::sync::Arc;
 
 use cpui::{
-    App, AppControl, Appearance, BaseColor, Bitmap, Color, Frame, IconName, Options, Rect, Theme,
-    Ui, Window,
+    App, AppControl, Appearance, BaseColor, Bitmap, Color, FontSet, Frame, IconName, Options,
+    Rect, Theme, Ui, Window,
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use kuku_remote_backend::ops;
@@ -44,7 +44,8 @@ struct KuKuLiteApp {
     rx: UnboundedReceiver<LiteMsg>,
     instance: SingleInstance,
     tray: Option<Tray>,
-    tray_initialized: bool,
+    tray_retry_attempts: u8,
+    last_tray_attempt_ms: u64,
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
@@ -80,7 +81,8 @@ impl KuKuLiteApp {
             rx,
             instance,
             tray: None,
-            tray_initialized: false,
+            tray_retry_attempts: 0,
+            last_tray_attempt_ms: 0,
             last_tray_listening: None,
             pending_hide_main: false,
             pending_reveal_main: false,
@@ -99,6 +101,94 @@ impl KuKuLiteApp {
         }
     }
 
+    fn apply_ui_prefs_after_sync(&mut self) {
+        let ui_prefs = ops::get_ui_preferences(&self.state.backend);
+        self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
+        let next_lang = match ui_prefs.language.as_deref() {
+            Some("en") | Some("en-US") => Lang::En,
+            _ => Lang::Zh,
+        };
+        if self.state.lang != next_lang {
+            self.state.lang = next_lang;
+            self.last_tray_listening = None;
+        }
+        self.state.direct_encryption_mode = ui_prefs.direct_encryption_mode.clone();
+        self.state.allow_wan_p2p_unencrypted_toggle = ui_prefs.allow_wan_p2p_unencrypted;
+        self.state.host_min_direct_encryption_mode = ui_prefs.host_min_direct_encryption_mode.clone();
+        self.state.sync_relay_prefs_from_ui_prefs(&ui_prefs);
+    }
+
+    fn refresh_ram_views_from_backend(&mut self) {
+        self.state.bookmarks = self
+            .state
+            .backend
+            .bookmarks
+            .read()
+            .map(|b| b.clone())
+            .unwrap_or_default();
+        self.state.self_hosted_relays = ops::list_self_hosted_relays(&self.state.backend);
+        self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
+        self.state.proxy_settings = ops::get_network_proxy_settings(&self.state.backend);
+        self.apply_ui_prefs_after_sync();
+    }
+
+    fn sync_network_inputs_from_ram(&mut self) {
+        self.state.proxy_mode_choice = match self.state.proxy_settings.mode {
+            kuku_remote::system_proxy::NetworkProxyMode::System => 0,
+            kuku_remote::system_proxy::NetworkProxyMode::Direct => 1,
+            kuku_remote::system_proxy::NetworkProxyMode::Custom => 2,
+        };
+        self.state.proxy_custom_url_input = self.state.proxy_settings.custom_url.clone();
+        self.state.proxy_control_only_toggle = self.state.proxy_settings.control_plane_only;
+        self.state.proxy_bypass_input = self.state.proxy_settings.bypass_hosts.clone();
+        self.state.private_cloud_url_input = self.state.private_cloud.ws_url.clone();
+    }
+
+    fn handle_piv_locked_transition(&mut self, prev_locked: bool) {
+        let has_active = self.state.active_remote.is_some();
+        if !prev_locked || has_active {
+            if let Some(prev) = self.state.active_remote.take() {
+                prev.shutdown();
+            }
+            self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
+            self.state.prev_mouse_buttons = 0;
+            self.state.prev_mouse_norm = None;
+            self.state.remote_fullscreen = false;
+            self.state.remote_hud_hidden = false;
+            self.state.remote_hud_hover_revealed = false;
+            self.state.remote_hud_bottom_px = None;
+            self.state.remote_needs_focus = false;
+            self.state.zeroize_sensitive_ram();
+        }
+        self.state.account = ops::get_account_session(&self.state.backend);
+    }
+
+    fn lock_workspace_now(&mut self) {
+        if let Some(prev) = self.state.active_remote.take() {
+            prev.shutdown();
+        }
+        self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
+        kuku_remote_backend::piv_auth::lock_and_zeroize(
+            &self.state.backend,
+            self.state
+                .lang
+                .pick("用户手动锁定便携工作台", "Locked manually by user"),
+        );
+        self.state.piv_status = self.state.backend.piv.status();
+        self.handle_piv_locked_transition(false);
+    }
+
+    fn cleanup_before_quit(&mut self) {
+        if let Some(prev) = self.state.active_remote.take() {
+            prev.shutdown();
+        }
+        self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
+        kuku_remote_backend::piv_auth::lock_and_zeroize(&self.state.backend, "process_exit");
+        self.state.zeroize_sensitive_ram();
+        self.allow_quit = true;
+        self.state.ui_port.mark_quitting();
+    }
+
     fn process_state_msg(&mut self, msg: LiteMsg) -> Option<WindowAction> {
         match msg {
             LiteMsg::RefreshAll => {
@@ -106,10 +196,16 @@ impl KuKuLiteApp {
                 if self.state.demo_active {
                     return None;
                 }
+                let prev_locked = self.state.piv_status.locked;
                 let st = ops::get_agent_host_status_inner(&self.state.backend);
                 self.state.apply_host_status(st);
                 self.state.account = ops::get_account_session(&self.state.backend);
                 self.state.piv_status = self.state.backend.piv.status();
+                if self.state.piv_status.locked {
+                    self.handle_piv_locked_transition(prev_locked);
+                } else {
+                    self.refresh_ram_views_from_backend();
+                }
             }
             LiteMsg::HostStatus(Ok(st)) => self.state.apply_host_status(st),
             LiteMsg::HostStatus(Err(err)) => {
@@ -167,6 +263,12 @@ impl KuKuLiteApp {
             LiteMsg::AppSsoChallenge(Err(err)) => self.state.toast(err, true),
             LiteMsg::OfficialRelays(Ok(list)) => self.state.official_relays = list,
             LiteMsg::OfficialRelays(Err(_)) => {}
+            LiteMsg::RelayRtts(results) => {
+                self.state.set_busy("relay_probe", false);
+                for (id, rtt) in results {
+                    self.state.relay_rtts.insert(id, rtt);
+                }
+            }
             LiteMsg::PrivateCloud(Ok(cfg)) => {
                 self.state.private_cloud = cfg;
                 self.state.toast(
@@ -281,6 +383,16 @@ impl KuKuLiteApp {
                 self.state.set_busy("piv_detect", false);
                 self.state.piv_card = Some(card);
             }
+            LiteMsg::PivStatusUpdated(st) => {
+                let prev_locked = self.state.piv_status.locked;
+                self.state.piv_status = st;
+                if self.state.piv_status.locked {
+                    self.handle_piv_locked_transition(prev_locked);
+                } else {
+                    self.state.account = ops::get_account_session(&self.state.backend);
+                    self.refresh_ram_views_from_backend();
+                }
+            }
             LiteMsg::PivUnlocked(res) => {
                 self.state.set_busy("piv_unlock", false);
                 self.state.piv_status = self.state.backend.piv.status();
@@ -288,14 +400,8 @@ impl KuKuLiteApp {
                     Ok(st) => {
                         self.state.piv_status = st;
                         self.state.account = ops::get_account_session(&self.state.backend);
-                        self.state.bookmarks =
-                            kuku_remote_backend::load_bookmarks(&self.state.backend.data_dir);
-                        let ui_prefs = ops::get_ui_preferences(&self.state.backend);
-                        self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
-                        self.state.lang = match ui_prefs.language.as_deref() {
-                            Some("en") | Some("en-US") => crate::state::Lang::En,
-                            _ => crate::state::Lang::Zh,
-                        };
+                        self.refresh_ram_views_from_backend();
+                        self.sync_network_inputs_from_ram();
                         self.state.refresh_all_async();
                         self.state.toast(
                             self.state
@@ -312,14 +418,8 @@ impl KuKuLiteApp {
                 self.state.piv_status = self.state.backend.piv.status();
                 match res {
                     Ok(out) => {
-                        self.state.bookmarks =
-                            kuku_remote_backend::load_bookmarks(&self.state.backend.data_dir);
-                        let ui_prefs = ops::get_ui_preferences(&self.state.backend);
-                        self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
-                        self.state.lang = match ui_prefs.language.as_deref() {
-                            Some("en") | Some("en-US") => crate::state::Lang::En,
-                            _ => crate::state::Lang::Zh,
-                        };
+                        self.refresh_ram_views_from_backend();
+                        self.sync_network_inputs_from_ram();
                         self.state.refresh_all_async();
                         self.state.toast(
                             format!(
@@ -348,6 +448,94 @@ impl KuKuLiteApp {
                 if has_pending {
                     return Some(WindowAction::RevealMain);
                 }
+            }
+            LiteMsg::WolReadiness(Ok(rep)) => {
+                if self.state.wol_selected_macs.is_empty()
+                    && let Some(first_mac) = rep.recommended_macs.first()
+                {
+                    self.state.wol_selected_macs = vec![first_mac.clone()];
+                }
+                self.state.wol_readiness = Some(rep);
+            }
+            LiteMsg::WolReadiness(Err(err)) => self.state.toast(err, true),
+            LiteMsg::WolOsSetup(Ok(res)) => {
+                let msg = res.message.clone();
+                let is_err = !res.applied && !res.requires_elevation;
+                self.state.wol_readiness = Some(res.readiness.clone());
+                self.state.wol_setup_result = Some(res);
+                self.state.toast(msg, is_err);
+            }
+            LiteMsg::WolOsSetup(Err(err)) => self.state.toast(err, true),
+            LiteMsg::WolVerify(Ok(res)) => {
+                let lang = self.state.lang;
+                self.state.wol_readiness = Some(res.readiness.clone());
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                if res.ok {
+                    self.state.toast(
+                        if lang == crate::state::Lang::Zh {
+                            format!(
+                                "WoL 可用性检测通过（派发 {} 组幻数据包 · 在线局域网转发节点 {} 台）",
+                                res.packets_sent, res.online_lan_peer_count
+                            )
+                        } else {
+                            format!(
+                                "WoL availability verified ({} packet(s) sent · {} online LAN peer(s))",
+                                res.packets_sent, res.online_lan_peer_count
+                            )
+                        },
+                        false,
+                    );
+                } else {
+                    self.state.toast(
+                        res.failure_reason.clone().unwrap_or_else(|| {
+                            lang.pick("WoL 可用性检测未通过", "WoL availability check failed")
+                                .to_owned()
+                        }),
+                        true,
+                    );
+                }
+                self.state.wol_verify_result = Some(res);
+            }
+            LiteMsg::WolVerify(Err(err)) => self.state.toast(err, true),
+            LiteMsg::WakeDeviceResult(Ok(res)) => {
+                self.state.set_busy("wake_device", false);
+                let lang = self.state.lang;
+                let macs = res.normalized_macs.join(", ");
+                if res.local_packets_sent == 0 && res.peer_forwarded_count == 0 {
+                    let err_detail = res
+                        .cloud_error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default();
+                    self.state.toast(
+                        if lang == crate::state::Lang::Zh {
+                            format!("已尝试唤醒 {macs}，但本机直发 0 组且暂无在线局域网转发节点{err_detail}")
+                        } else {
+                            format!("Attempted WoL for {macs}, but 0 local packets sent and no online LAN peer available{err_detail}")
+                        },
+                        true,
+                    );
+                } else {
+                    self.state.toast(
+                        if lang == crate::state::Lang::Zh {
+                            format!(
+                                "已向 {macs} 发送唤醒包（本机 {} 组 · 同账号节点 {} 台）",
+                                res.local_packets_sent, res.peer_forwarded_count
+                            )
+                        } else {
+                            format!(
+                                "Sent WoL packet to {macs} ({} local · {} peer(s))",
+                                res.local_packets_sent, res.peer_forwarded_count
+                            )
+                        },
+                        false,
+                    );
+                }
+            }
+            LiteMsg::WakeDeviceResult(Err(err)) => {
+                self.state.set_busy("wake_device", false);
+                self.state.toast(err, true);
             }
             LiteMsg::ShowMainWindow => return Some(WindowAction::RevealMain),
             LiteMsg::RequestExit(_code) => return Some(WindowAction::Quit),
@@ -378,20 +566,27 @@ impl KuKuLiteApp {
     }
 
     fn shutdown_and_quit(&mut self, app: &mut AppControl<'_>) {
-        if let Some(prev) = self.state.active_remote.take() {
-            prev.shutdown();
-        }
-        self.allow_quit = true;
-        self.state.ui_port.mark_quitting();
+        self.cleanup_before_quit();
         app.quit();
     }
 
     fn sync_tray(&mut self, app: &mut AppControl<'_>) {
-        if !self.tray_initialized {
-            self.tray_initialized = true;
-            if let Ok(tray) = Tray::new("com.kukuvm.remote.lite", &build_tray_icon()) {
-                tray.wake_with(app.waker());
-                self.tray = Some(tray);
+        if self.tray.is_none() && self.tray_retry_attempts < 6 {
+            let now_ms = kuku_remote::now_epoch_ms();
+            if self.tray_retry_attempts == 0
+                || now_ms.saturating_sub(self.last_tray_attempt_ms) >= 3_000
+            {
+                self.last_tray_attempt_ms = now_ms;
+                match Tray::new("com.kukuvm.remote.lite", &build_tray_icon()) {
+                    Ok(tray) => {
+                        tray.wake_with(app.waker());
+                        self.tray = Some(tray);
+                        self.tray_retry_attempts = 0;
+                    }
+                    Err(_) => {
+                        self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
+                    }
+                }
             }
         }
         let listening = self.state.host_status.listening && !self.state.host_status.shield_paused;
@@ -534,6 +729,43 @@ impl KuKuLiteApp {
                             .truncate();
                     });
                 });
+
+                if self.state.piv_status.portable_mode {
+                    let mut lock_clicked = false;
+                    ui.row()
+                        .w_fill()
+                        .px(6)
+                        .py(4)
+                        .gap(6)
+                        .items_center()
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            if self.state.piv_status.read_only_ram {
+                                ui.badge(lang.pick("只读内存态", "Read-Only RAM"))
+                                    .warning();
+                            } else {
+                                ui.badge(lang.pick("USB 便携", "USB Portable"))
+                                    .primary();
+                            }
+                            ui.spacer();
+                            if self.state.piv_status.unlocked_key_id.is_some()
+                                && ui
+                                    .button(lang.pick("锁屏", "Lock"))
+                                    .icon(IconName::Lock)
+                                    .icon_only()
+                                    .tooltip(lang.pick("立即锁定便携工作台", "Lock Portable Workspace"))
+                                    .danger()
+                                    .small()
+                                    .clicked()
+                            {
+                                lock_clicked = true;
+                            }
+                        });
+                    if lock_clicked {
+                        self.lock_workspace_now();
+                    }
+                }
 
                 // Live local host pill card
                 ui.column()
@@ -709,11 +941,7 @@ impl KuKuLiteApp {
                     .w_fill()
                     .clicked()
                 {
-                    if let Some(prev) = self.state.active_remote.take() {
-                        prev.shutdown();
-                    }
-                    self.allow_quit = true;
-                    self.state.ui_port.mark_quitting();
+                    self.cleanup_before_quit();
                     ui.quit();
                 }
             });
@@ -771,6 +999,30 @@ impl KuKuLiteApp {
                     ui.text(title).text_size(18).font_bold().truncate();
                     ui.text(subtitle).text_sm().muted().truncate();
                 });
+
+                let mut header_lock_clicked = false;
+                if self.state.piv_status.portable_mode {
+                    if self.state.piv_status.read_only_ram {
+                        ui.badge(lang.pick("只读内存态", "Read-Only RAM"))
+                            .warning();
+                    } else {
+                        ui.badge(lang.pick("USB 便携版", "USB Portable"))
+                            .primary();
+                    }
+                    if self.state.piv_status.unlocked_key_id.is_some()
+                        && ui
+                            .button(lang.pick("锁屏", "Lock"))
+                            .icon(IconName::Lock)
+                            .danger()
+                            .small()
+                            .clicked()
+                    {
+                        header_lock_clicked = true;
+                    }
+                }
+                if header_lock_clicked {
+                    self.lock_workspace_now();
+                }
 
                 match self.state.tab {
                     Tab::Remote => {
@@ -859,11 +1111,7 @@ impl App for KuKuLiteApp {
         self.drain_messages(None);
         if self.pending_quit {
             self.pending_quit = false;
-            if let Some(prev) = self.state.active_remote.take() {
-                prev.shutdown();
-            }
-            self.allow_quit = true;
-            self.state.ui_port.mark_quitting();
+            self.cleanup_before_quit();
             ui.quit();
             return;
         }
@@ -1024,8 +1272,7 @@ impl App for KuKuLiteApp {
         if let Some(prev) = self.state.active_remote.take() {
             prev.shutdown();
         }
-        self.allow_quit = true;
-        self.state.ui_port.mark_quitting();
+        self.cleanup_before_quit();
         true
     }
 
@@ -1065,7 +1312,10 @@ impl App for KuKuLiteApp {
         if self.pending_reopen_main && !app.windows().contains(&Window::MAIN) {
             self.pending_reopen_main = false;
             self.state.ui_port.set_window_visibility(true, true);
-            app.open_window(Window::MAIN, main_window_options(self.state.dark_mode));
+            app.open_window(
+                Window::MAIN,
+                main_window_options(self.state.dark_mode, self.state.lang),
+            );
         }
 
         if self.allow_quit
@@ -1073,6 +1323,9 @@ impl App for KuKuLiteApp {
                 && !self.pending_reopen_main
                 && app.windows().is_empty())
         {
+            if !self.allow_quit {
+                self.cleanup_before_quit();
+            }
             app.quit();
             return;
         }
@@ -1148,7 +1401,10 @@ impl KuKuLiteApp {
             }
         } else {
             self.pending_reopen_main = false;
-            app.open_window(Window::MAIN, main_window_options(self.state.dark_mode));
+            app.open_window(
+                Window::MAIN,
+                main_window_options(self.state.dark_mode, self.state.lang),
+            );
         }
     }
 }
@@ -1357,8 +1613,62 @@ fn build_kuku_theme(dark: bool) -> Theme {
     }
 }
 
-fn main_window_options(dark_mode: bool) -> Options {
+fn build_kuku_fonts(lang: Lang) -> FontSet {
+    let mut fonts = FontSet::default();
+    fonts.cjk_language = Some(match lang {
+        Lang::Zh => "zh-CN".to_owned(),
+        Lang::En => "en-US".to_owned(),
+    });
+    fonts
+}
+
+fn build_window_icon() -> Bitmap {
+    let w = 64usize;
+    let h = 64usize;
+    let rx = 14.0f32;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let cx = (rx - x as f32 - 0.5)
+                .max(0.0)
+                .max(x as f32 + 0.5 - (w as f32 - rx));
+            let cy = (rx - y as f32 - 0.5)
+                .max(0.0)
+                .max(y as f32 + 0.5 - (h as f32 - rx));
+            if cx * cx + cy * cy > rx * rx {
+                continue;
+            }
+            let in_stem = (19..27).contains(&x) && (15..49).contains(&y);
+            let in_top = (15..32).contains(&y)
+                && (27 + (32 - y)).saturating_sub(7) <= x
+                && x < 27 + (32 - y) + 4
+                && x >= 27;
+            let in_bot = (32..49).contains(&y)
+                && (27 + (y - 32)).saturating_sub(7) <= x
+                && x < 27 + (y - 32) + 4
+                && x >= 27;
+            if in_stem || in_top || in_bot {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = 37;
+                rgba[idx + 1] = 99;
+                rgba[idx + 2] = 235;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    Bitmap::from_rgba(w as u32, h as u32, rgba).unwrap_or_else(build_tray_icon)
+}
+
+fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
     Options::new("KuKu Remote Lite")
+        .app_id("kuku-remote-lite")
+        .icon(build_window_icon())
+        .fonts(build_kuku_fonts(lang))
         .size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         .min_size(MIN_WIDTH, MIN_HEIGHT)
         .centered()
@@ -1452,6 +1762,7 @@ fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
@@ -1473,15 +1784,78 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     let (cli_portable, cli_data_dir) = parse_portable_cli_args();
-    let _portable_resolved = kuku_remote::portable::init_portable_runtime(
+    let portable_resolved = kuku_remote::portable::init_portable_runtime(
         cli_data_dir.as_deref(),
         cli_portable,
         cfg!(feature = "portable-default"),
     );
+    if portable_resolved.mode.is_read_only_abort()
+        || kuku_remote::portable::portable_fatal_abort_error().is_some()
+    {
+        let err = kuku_remote::portable::portable_fatal_abort_error()
+            .or(portable_resolved.fatal_error)
+            .unwrap_or_else(|| {
+                "Portable mode aborted: data directory is read-only".to_owned()
+            });
+        eprintln!("FATAL: {err}");
+        if !std::env::args().any(|a| a == "--hidden" || a == "--background") {
+            struct PortableFatalApp {
+                err: String,
+            }
+            impl App for PortableFatalApp {
+                fn ui(&mut self, ui: &mut Ui<'_>) {
+                    let theme = ui.theme();
+                    ui.column()
+                        .fill()
+                        .p(24)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.card().w(480).p(20).children(|ui| {
+                                ui.column().w_fill().gap(12).children(|ui| {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        ui.icon(IconName::Warning)
+                                            .size(22)
+                                            .text_color(theme.danger);
+                                        ui.heading(
+                                            "KuKu Remote Portable · 启动中止 / Startup Aborted",
+                                        );
+                                    });
+                                    ui.text(&self.err).text_sm();
+                                    ui.row().w_fill().children(|ui| {
+                                        ui.spacer();
+                                        if ui.button("退出 / Exit").danger().clicked() {
+                                            ui.quit();
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                }
+            }
+            let opts = Options::new("KuKu Remote Portable — Fatal Error")
+                .size(540, 260)
+                .min_size(420, 220)
+                .centered()
+                .themes(build_kuku_theme(false), build_kuku_theme(true))
+                .appearance(Appearance::Dark);
+            let _ = cpui::run(opts, PortableFatalApp { err });
+        }
+        drop(instance);
+        std::process::exit(1);
+    }
     let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+    if matches!(
+        kuku_remote_backend::ota_rollback::run_stage0_ota_boot_gate(&data_dir),
+        kuku_remote_backend::ota_rollback::Stage0BootAction::ExitAfterRollback
+    ) {
+        drop(instance);
+        return Ok(());
+    }
     let disp_ver = kuku_proto::app_display_version();
     kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
-    let _ = kuku_proto::init_in_process_crash_hooks("kuku-remote-lite", &disp_ver, &data_dir);
+    let crash_dir = kuku_proto::init_in_process_crash_hooks("kuku-remote-lite", &disp_ver, &data_dir);
+    kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
 
     kuku_remote_backend::desktop_host::init_process_dpi_awareness();
     kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
@@ -1490,7 +1864,8 @@ fn main() -> Result<(), cpui::Error> {
         kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
     }
 
-    let hidden_boot = std::env::args().any(|a| a == "--hidden" || a == "--background");
+    let explicit_hidden_boot = std::env::args().any(|a| a == "--hidden" || a == "--background");
+    let autostart_boot = std::env::args().any(|a| a == "--autostart");
     let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
     let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
     let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
@@ -1507,8 +1882,9 @@ fn main() -> Result<(), cpui::Error> {
         kuku_proto::DiagLevel::Info,
         "lite.boot",
         &format!(
-            "hidden_boot={} relaunch={} data_dir={}",
-            hidden_boot,
+            "explicit_hidden={} autostart={} relaunch={} data_dir={}",
+            explicit_hidden_boot,
+            autostart_boot,
             is_relaunch,
             data_dir.display()
         ),
@@ -1519,9 +1895,16 @@ fn main() -> Result<(), cpui::Error> {
     );
     kuku_remote_backend::register_runtime_handle(rt.handle().clone());
     let _rt_guard = rt.enter();
+    {
+        let health_dir = data_dir.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_dir);
+        });
+    }
 
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();
-    let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !hidden_boot));
+    let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !explicit_hidden_boot));
 
     let backend = Arc::new(RemoteAppState::with_data_dir(data_dir));
     ui_port.bind_state(Arc::clone(&backend));
@@ -1536,7 +1919,12 @@ fn main() -> Result<(), cpui::Error> {
     ops::sync_cloud_mesh_registration_inner(&backend);
 
     let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
-    let options = main_window_options(lite_state.dark_mode);
+    let hidden_boot =
+        explicit_hidden_boot || (autostart_boot && lite_state.silent_autostart_toggle);
+    lite_state
+        .ui_port
+        .set_window_visibility(!hidden_boot, !hidden_boot);
+    let options = main_window_options(lite_state.dark_mode, lite_state.lang);
     let app = KuKuLiteApp::new(lite_state, rx, instance);
     if hidden_boot {
         cpui::run_in_background(options, app)

@@ -15,6 +15,7 @@ import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
   DesktopPermissionStatus,
+  DirectCipherMode,
   DiscoveredPeer,
   DynamicNetworkProfile,
   KeymapProfile,
@@ -337,6 +338,9 @@ let uiPrefsState: UiPreferencesView = {
   connection_route_mode: "p2p_first",
   relay_transport_mode: "auto",
   relay_disable_dscp: false,
+  direct_encryption_mode: "weak",
+  allow_wan_p2p_unencrypted: false,
+  host_min_direct_encryption_mode: "none",
 };
 
 let networkProxyState: NetworkProxySettingsView = {
@@ -710,7 +714,26 @@ export async function demoInvoke<T>(
 
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
+    case "confirm_app_boot_healthy":
+    case "dismiss_auto_rollback_notice":
       return undefined as unknown as T;
+
+    case "get_ota_rollback_status":
+      return {
+        canRollback: false,
+        track: null,
+        fromVersion: null,
+        toVersion: null,
+        fromSource: null,
+        updatedAtMs: null,
+        allowRollback: true,
+        suppressedVersions: [],
+        autoRollbackNotice: null,
+        hasPendingFeedback: false,
+      } as unknown as T;
+
+    case "flush_pending_rollback_feedback":
+      return null as unknown as T;
 
     case "get_build_flavor_info":
       return demoBuildFlavor() as unknown as T;
@@ -1559,6 +1582,13 @@ export async function demoInvoke<T>(
       const hostId = String(args.hostId ?? "482913075");
       const sinceClipboardSeq = Number(args.sinceClipboardSeq ?? 0) || 0;
       const dev = findDemoDevice(hostId) ?? DEMO_DEVICES[0];
+      const prefEnc = (uiPrefsState.direct_encryption_mode as DirectCipherMode) || "weak";
+      const effectiveEnc: DirectCipherMode =
+        dev.transport !== "direct_p2p"
+          ? "full"
+          : prefEnc === "none" && !dev.isLan && !uiPrefsState.allow_wan_p2p_unencrypted
+          ? "weak"
+          : prefEnc;
       const meta: RemoteSessionLiveMeta = {
         cursor_css: "default",
         cursor_visible: true,
@@ -1569,6 +1599,7 @@ export async function demoInvoke<T>(
         transport_kind: dev.transport,
         addr: dev.addr,
         is_lan: dev.isLan,
+        effective_encryption_mode: effectiveEnc,
         capture_ms: 1.6,
         encode_ms: 2.3,
         pacer_ms: 0.7,

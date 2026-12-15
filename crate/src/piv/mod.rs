@@ -7,23 +7,27 @@ pub mod transport;
 pub mod watcher;
 
 pub use apdu::{
-    CANDIDATE_SLOT_PAIRS, PRINTED_INFO_OBJ, ParsedKukuPivCert, PivCardTransport, PivSlot,
-    PivSlotPair, SlotOccupancy, build_compact_kuku_x509_cert, ecdh_agree_p256,
-    find_enrolled_kuku_slot, generate_p256_keypair, parse_kuku_x509_cert, probe_pin_retries,
-    read_printed_info, read_slot_cert_der, select_available_piv_slot_pair, select_piv_applet,
-    sign_digest_p256, verify_pin, write_printed_info, write_slot_cert_der,
+    CANDIDATE_SLOT_PAIRS, DEFAULT_FACTORY_MANAGEMENT_KEY_9B, PIV_ALG_3DES_ECB, PIV_KEY_MGMT,
+    PRINTED_INFO_OBJ, ParsedKukuPivCert, PivCardTransport, PivSlot, PivSlotPair, SlotOccupancy,
+    YUBIKEY_PIN_POLICY_ONCE, YUBIKEY_TOUCH_POLICY_CACHED, authenticate_management_key_9b,
+    build_compact_kuku_x509_cert, ecdh_agree_p256, find_enrolled_kuku_slot,
+    generate_p256_keypair, generate_p256_keypair_with_policy, parse_kuku_x509_cert,
+    probe_pin_retries, read_printed_info, read_slot_cert_der, select_available_piv_slot_pair,
+    select_piv_applet, sign_digest_p256, verify_pin, write_printed_info, write_slot_cert_der,
 };
 pub use envelope::{
-    BOOTSTRAP_MAGIC, MAX_BOOTSTRAP_BYTES, PivBootstrapSecretPayload,
-    PortableVaultHeader, PortableVaultPayload, VAULT_MAGIC, build_passphrase_keyslot,
-    build_piv_keyslot, open_piv_bootstrap_envelope, open_portable_vault_with_piv,
-    open_portable_vault_with_vmk, parse_portable_vault_header, seal_piv_bootstrap_envelope,
-    seal_portable_vault_bytes, sha256_hex_bytes, unwrap_32_hex_key_piv_ecdh,
-    unwrap_32_key_argon2id, wrap_32_hex_key_piv_p256, wrap_32_key_argon2id,
+    BOOTSTRAP_MAGIC, MAX_BOOTSTRAP_BYTES, PivBootstrapSecretPayload, PortableVaultHeader,
+    PortableVaultPayload, VAULT_MAGIC, build_passphrase_keyslot, build_piv_keyslot,
+    open_piv_bootstrap_envelope, open_portable_vault_with_piv, open_portable_vault_with_vmk,
+    parse_portable_vault_header, seal_piv_bootstrap_envelope, seal_portable_vault_bytes,
+    sha256_hex_bytes, unwrap_32_hex_key_piv_ecdh, unwrap_32_key_argon2id,
+    wrap_32_hex_key_piv_p256, wrap_32_key_argon2id,
 };
-pub use transport::{
-    MockPivCard, PcscCard, PcscContext, connect_first_piv_card, list_piv_readers,
-};
+#[cfg(any(test, feature = "piv-mock"))]
+pub use transport::MockPivCard;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub use transport::PcscTransaction;
+pub use transport::{PcscCard, PcscContext, connect_first_piv_card, list_piv_readers};
 pub use watcher::PivPresenceWatcher;
 
 #[cfg(test)]
@@ -158,5 +162,76 @@ mod tests {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &auth_pub)
             .verify(msg.as_bytes(), &sig)
             .expect("ring must verify PIV signature");
+
+        // Reject empty key_id in open_portable_vault_with_piv
+        assert!(
+            open_portable_vault_with_piv(&mut card, "", pair.km_slot, &vault_bytes).is_err()
+        );
+    }
+
+    #[test]
+    fn apdu_chaining_6c_retry_9b_auth_0x88_preserve_gzip_cert_and_vendor_tag_fallback() {
+        let mut card = MockPivCard::new("YubiKey 5C NFC", "654321");
+        select_piv_applet(&mut card).unwrap();
+        verify_pin(&mut card, "654321", 2, false).unwrap();
+
+        // 1. 9B Management key auth (success with factory key, failure with wrong key)
+        authenticate_management_key_9b(&mut card, &DEFAULT_FACTORY_MANAGEMENT_KEY_9B).unwrap();
+        assert!(card.is_mgmt_authenticated());
+        let bad_key = [0xFFu8; 24];
+        assert!(authenticate_management_key_9b(&mut card, &bad_key).is_err());
+
+        // 2. Vendor tag 0xAA/0xAB SW=6A80 fallback in generate_p256_keypair
+        card.set_reject_vendor_policy_tags_for_test(true);
+        let auth_pub = generate_p256_keypair(&mut card, PivSlot::Slot9A).unwrap();
+        assert_eq!(auth_pub.len(), 65);
+        card.set_reject_vendor_policy_tags_for_test(false);
+        let km_pub = generate_p256_keypair(&mut card, PivSlot::Slot9D).unwrap();
+
+        // 3. 0x5FC109: missing 0x01 when 0x88 is present returns Ok(None), and write preserves 0x88!
+        let mut admin_88 = vec![0x88, 0x04, 0xDE, 0xAD, 0xBE, 0xEF];
+        admin_88.extend_from_slice(&[0xFE, 0x00]);
+        card.seed_printed_info_raw_for_test(admin_88);
+        assert_eq!(read_printed_info(&mut card).unwrap(), None);
+
+        let boot_secret = PivBootstrapSecretPayload {
+            cloud_base_url: "https://api.kukuvm.com".into(),
+            fallback_cloud_urls: vec![],
+            fallback_relay_ws_urls: vec![],
+            sync_root_hint: "sr_9b".into(),
+            updated_at_ms: 9999,
+        };
+        let sealed_boot =
+            seal_piv_bootstrap_envelope("pivk_9b", PivSlot::Slot9D, &km_pub, &boot_secret).unwrap();
+        write_printed_info(&mut card, &sealed_boot).unwrap();
+        let raw_53_inner = card.get_printed_info_raw_for_test().unwrap();
+        assert_eq!(
+            apdu::parse_ber_tlv_find(raw_53_inner, 0x88).unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            "YubiKey 0x88 TLV must be preserved across write_printed_info"
+        );
+        assert_eq!(read_printed_info(&mut card).unwrap().unwrap(), sealed_boot);
+
+        // Tampering km_slot in bootstrap wire envelope must fail AAD verification
+        let mut boot_json: serde_json::Value = serde_json::from_slice(&sealed_boot).unwrap();
+        boot_json["km_slot"] = serde_json::json!("83");
+        let tampered_boot = serde_json::to_vec(&boot_json).unwrap();
+        assert!(open_piv_bootstrap_envelope(&mut card, &tampered_boot).is_err());
+
+        // 4. SW=61 multi-chunk GET RESPONSE + SW=6C Wrong-Le retry + GZIP cert decompression
+        let cert_der = build_compact_kuku_x509_cert(
+            "https://api.kukuvm.com",
+            "pivk_gz",
+            "usr_gz",
+            PivSlot::Slot9D,
+            &auth_pub,
+            &[0x07],
+        )
+        .unwrap();
+        card.seed_gzip_cert_for_test(PivSlot::Slot9A, &cert_der);
+        card.set_max_response_chunk_for_test(Some(24));
+        card.set_force_wrong_le_once_for_test(Some(24));
+        let got_der = read_slot_cert_der(&mut card, PivSlot::Slot9A).unwrap().unwrap();
+        assert_eq!(got_der, cert_der);
     }
 }

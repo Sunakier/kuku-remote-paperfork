@@ -1,14 +1,16 @@
 import { DecisionDialog } from "./DecisionDialog";
-import { Bell, Download, ExternalLink } from "lucide-react";
+import { ManualRollbackDialog } from "./OtaRollbackFeedbackDialog";
+import { Bell, Download, ExternalLink, RotateCcw } from "lucide-react";
 import { getAnnouncementContent } from "../utils/announcement";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useCallback, useEffect, useState } from "react";
-import { listenHostEvent, remoteApi } from "../api/remote";
+import { getOtaRollbackStatus, listenHostEvent, remoteApi } from "../api/remote";
 import type {
   AppUpdateCheckView,
   AppUpdateProgressEvent,
   ClientAnnouncementItem,
+  OtaRollbackStatusView,
   PublicChangelogEntry,
 } from "../types/remote";
 
@@ -527,14 +529,19 @@ export function StartupUpdateAndAnnouncementPopups({
     if (!enabled) return;
     let cancelled = false;
 
-    void remoteApi
-      .checkAppUpdate()
-      .then((info) => {
-        if (!cancelled && info.has_update) {
-          setUpdatePrompt(info);
-        }
-      })
-      .catch(() => {});
+    void Promise.all([
+      remoteApi.checkAppUpdate().catch(() => null),
+      getOtaRollbackStatus().catch(() => null),
+    ]).then(([info, rb]) => {
+      if (cancelled || !info || !info.has_update) return;
+      const cleanLatest = normalizeVersionTag(info.latest_version);
+      const suppressed = rb?.suppressedVersions?.some(
+        (v) => normalizeVersionTag(v) === cleanLatest
+      );
+      if (!suppressed) {
+        setUpdatePrompt(info);
+      }
+    });
 
     void fetchAnnouncementsShared()
       .then((list) => {
@@ -788,12 +795,21 @@ export function AppUpdateCard({
   const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
   const [progress, setProgress] = useAppUpdateProgress(updateInfo?.latest_version);
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
+  const [rollbackStatus, setRollbackStatus] = useState<OtaRollbackStatusView | null>(null);
+  const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
+
+  const refreshRollbackStatus = useCallback(() => {
+    void getOtaRollbackStatus()
+      .then((rb) => setRollbackStatus(rb))
+      .catch(() => {});
+  }, []);
 
   const handleCheck = async (silent = false) => {
     setChecking(true);
     try {
       const info = await remoteApi.checkAppUpdate();
       setUpdateInfo(info);
+      refreshRollbackStatus();
       if (!info.has_update && !silent) {
         onShowToast?.(t("proHome.updLatestToast", { version: info.current_version }));
       }
@@ -806,7 +822,15 @@ export function AppUpdateCard({
 
   useEffect(() => {
     void handleCheck(true);
-  }, []);
+    refreshRollbackStatus();
+  }, [refreshRollbackStatus]);
+
+  const isSuppressedTarget = Boolean(
+    updateInfo?.has_update &&
+      rollbackStatus?.suppressedVersions?.some(
+        (v) => normalizeVersionTag(v) === normalizeVersionTag(updateInfo.latest_version)
+      )
+  );
 
   return (
     <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -819,9 +843,27 @@ export function AppUpdateCard({
             {updateInfo?.has_update && updateInfo.file_size_bytes > 0
               ? ` · ${formatBytesSize(updateInfo.file_size_bytes)}`
               : ""}
+            {rollbackStatus?.canRollback && rollbackStatus.fromVersion
+              ? ` · ${t("otaRollback.updatedFromBadge", { version: rollbackStatus.fromVersion })}`
+              : ""}
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {rollbackStatus?.canRollback &&
+            rollbackStatus.allowRollback &&
+            rollbackStatus.fromVersion &&
+            rollbackStatus.toVersion && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={checking || installing}
+                onClick={() => setRollbackDialogOpen(true)}
+              >
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+                {t("otaRollback.rollbackBtn", { version: rollbackStatus.fromVersion })}
+              </Button>
+            )}
           <Button
             type="button"
             variant="outline" size="sm"
@@ -918,6 +960,11 @@ export function AppUpdateCard({
       )}
       {updateInfo?.has_update && (
         <>
+          {isSuppressedTarget && (
+            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {t("otaRollback.suppressedHint", { version: updateInfo.latest_version })}
+            </div>
+          )}
           <div style={{ fontSize: 12, color: "var(--online-text)" }}>
             {updateInfo.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
@@ -935,6 +982,19 @@ export function AppUpdateCard({
           />
         </>
       )}
+      {rollbackDialogOpen &&
+        rollbackStatus?.canRollback &&
+        rollbackStatus.fromVersion &&
+        rollbackStatus.toVersion && (
+          <ManualRollbackDialog
+            fromVersion={rollbackStatus.fromVersion}
+            toVersion={rollbackStatus.toVersion}
+            track={rollbackStatus.track ?? "ui_hot"}
+            onClose={() => setRollbackDialogOpen(false)}
+            onShowToast={onShowToast}
+            t={t}
+          />
+        )}
     </Card>
   );
 }

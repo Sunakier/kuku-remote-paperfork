@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cpui::{Color, IconName, Place, Rect, Side, Sizing, Ui};
 use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset, TransportPathKind};
 use kuku_remote::{DirectNetwork, DiscoveredPeer, SavedHostBookmark};
+use kuku_remote_backend::ops;
 
 use crate::remote_session::{
     self, ALL_REMOTE_KEYS, CodecPref, REMOTE_SCREEN_TAG, ScaleMode,
@@ -237,10 +238,40 @@ pub fn render_mesh_device_row(
                         .disabled(true);
                 }
                 DeviceStatus::Offline => {
-                    ui.button(lang.pick("设备离线", "Offline"))
-                        .outline()
-                        .small()
-                        .disabled(true);
+                    if node.is_wol_ready() {
+                        let waking = state.is_busy("wake_device");
+                        if ui
+                            .button(lang.pick("远程开机 (WoL)", "Wake (WoL)"))
+                            .icon(IconName::Power)
+                            .outline()
+                            .small()
+                            .loading(waking)
+                            .clicked()
+                            && !waking
+                        {
+                            let b = Arc::clone(&state.backend);
+                            let did = node.device_id.clone();
+                            let macs = node.wol_macs.clone();
+                            let bcasts = node.wol_broadcast_addrs.clone();
+                            state.set_busy("wake_device", true);
+                            state.spawn_backend(async move {
+                                LiteMsg::WakeDeviceResult(
+                                    kuku_remote_backend::ops::wake_remote_device(
+                                        &b,
+                                        did,
+                                        Some(macs),
+                                        Some(bcasts),
+                                    )
+                                    .await,
+                                )
+                            });
+                        }
+                    } else {
+                        ui.button(lang.pick("设备离线", "Offline"))
+                            .outline()
+                            .small()
+                            .disabled(true);
+                    }
                 }
             }
 
@@ -320,9 +351,138 @@ pub fn render_grouped_mesh_devices(
     }
 }
 
+fn render_quick_relay_bar(state: &mut LiteAppState, ui: &mut Ui<'_>) {
+    let lang = state.lang;
+    let theme = ui.theme();
+    let probing = state.is_busy("relay_probe");
+    let effective_sh_id = state.effective_self_hosted_relay_id();
+    let has_sh_or_private =
+        !state.self_hosted_relays.is_empty() || state.private_cloud.enabled;
+
+    let mut opts: Vec<(String, String)> = vec![(
+        "official:".to_owned(),
+        lang.pick("官方中继 · 自动选优", "Official · Auto Best")
+            .to_owned(),
+    )];
+    for node in &state.official_relays {
+        let rtt_txt = match state.relay_rtts.get(&node.node_id) {
+            Some(Some(ms)) => format!(" · {ms} ms"),
+            Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
+            None => String::new(),
+        };
+        opts.push((
+            format!("official:{}", node.node_id),
+            format!(
+                "{}: {} ({}){rtt_txt}",
+                lang.pick("官方", "Official"),
+                node.display_name,
+                node.region
+            ),
+        ));
+    }
+    for sh in &state.self_hosted_relays {
+        let rtt_txt = match state.relay_rtts.get(&sh.id) {
+            Some(Some(ms)) => format!(" · {ms} ms"),
+            Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
+            None => String::new(),
+        };
+        opts.push((
+            format!("sh:{}", sh.id),
+            format!("{}: {}{rtt_txt}", lang.pick("自建", "Self-Hosted"), sh.name),
+        ));
+    }
+    if state.private_cloud.enabled {
+        let rtt_txt = match state.relay_rtts.get("private-cloud") {
+            Some(Some(ms)) => format!(" · {ms} ms"),
+            Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
+            None => String::new(),
+        };
+        opts.push((
+            "sh:private-cloud".to_owned(),
+            format!("{}{rtt_txt}", lang.pick("私有云节点", "Private Cloud")),
+        ));
+    }
+
+    let current_val = if !effective_sh_id.is_empty()
+        && effective_sh_id != kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID
+    {
+        format!("sh:{effective_sh_id}")
+    } else if !state.preferred_official_relay_id.is_empty() {
+        let val = format!("official:{}", state.preferred_official_relay_id);
+        if !opts.iter().any(|(k, _)| k == &val) {
+            opts.push((
+                val.clone(),
+                format!(
+                    "{}: {}",
+                    lang.pick("官方", "Official"),
+                    state.preferred_official_relay_id
+                ),
+            ));
+        }
+        val
+    } else {
+        "official:".to_owned()
+    };
+
+    let mut picked = current_val;
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(6)
+        .gap(8)
+        .bg_muted()
+        .rounded_md()
+        .items_center()
+        .flex_wrap()
+        .children(|ui| {
+            ui.icon(IconName::Globe).size(15).text_color(theme.accent);
+            ui.text(lang.pick("中继节点", "Relay Node"))
+                .text_sm()
+                .font_semibold();
+            if ui.select(&mut picked, &opts).changed() {
+                if let Some(sh_id) = picked.strip_prefix("sh:") {
+                    state.select_preferred_self_hosted_relay(sh_id.to_owned());
+                } else if let Some(off_id) = picked.strip_prefix("official:") {
+                    if has_sh_or_private {
+                        state.select_preferred_self_hosted_relay(
+                            kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned(),
+                        );
+                    }
+                    state.select_preferred_official_relay(off_id.to_owned());
+                }
+            }
+            ui.spacer();
+            if ui
+                .button(lang.pick("测速", "Ping"))
+                .icon(IconName::Zap)
+                .outline()
+                .small()
+                .loading(probing)
+                .clicked()
+            {
+                state.probe_all_relay_rtts();
+            }
+            if ui
+                .button(lang.pick("中继设置", "Relay Settings"))
+                .outline()
+                .small()
+                .clicked()
+            {
+                state.tab = Tab::Relay;
+            }
+        });
+}
+
 fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let backend = Arc::clone(&state.backend);
+    #[cfg(feature = "readme-demo")]
+    let is_demo = state.demo_active;
+    #[cfg(not(feature = "readme-demo"))]
+    let is_demo = false;
+    if !is_demo {
+        state.bookmarks = ops::list_bookmarks(&backend);
+    }
     let connecting = state.is_busy("remote_connect");
     let theme = ui.theme();
 
@@ -380,28 +540,43 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     let pin = (!state.direct_pin_input.trim().is_empty())
                                         .then(|| state.direct_pin_input.trim().to_owned());
                                     if !state.bookmarks.iter().any(|b| b.addr == addr) {
-                                        state.bookmarks.push(SavedHostBookmark {
+                                        let bm = SavedHostBookmark {
                                             host_id: format!("direct-{addr}"),
                                             host_name: addr.clone(),
                                             addr,
                                             security_pin: pin,
                                             host_identity_pubkey_hex: None,
-                                        });
-                                        kuku_remote_backend::save_bookmarks(
-                                            &backend.data_dir,
-                                            &state.bookmarks,
-                                        );
-                                        state.toast(
-                                            lang.pick("已保存至常用主机", "Bookmark saved"),
-                                            false,
-                                        );
+                                            ..Default::default()
+                                        };
+                                        match ops::upsert_bookmark(bm, &backend) {
+                                            Ok(list) => {
+                                                state.bookmarks = list;
+                                                state.toast(
+                                                    lang.pick("已保存至常用主机", "Bookmark saved"),
+                                                    false,
+                                                );
+                                            }
+                                            Err(err) => state.toast(err, true),
+                                        }
                                     }
                                 }
                             }
                         });
                     }
                     ConnectMode::Relay => {
-                        if state.self_hosted_relays.is_empty() {
+                        let mut relays = state.self_hosted_relays.clone();
+                        if state.private_cloud.enabled
+                            && !state.private_cloud.ws_url.trim().is_empty()
+                            && !relays.iter().any(|r| r.id == "private-cloud")
+                            && let Some(cfg) = backend
+                                .standby_sh_config
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone())
+                        {
+                            relays.push(kuku_remote_backend::ops::standby_cfg_to_relay_node(cfg));
+                        }
+                        if relays.is_empty() {
                             ui.row()
                                 .w_fill()
                                 .p(10)
@@ -411,8 +586,8 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .rounded_md()
                                 .children(|ui| {
                                     ui.text(lang.pick(
-                                        "尚未配置自建中继节点，请先在「中继与网络」添加节点或导入分享码。",
-                                        "No self-hosted relays configured yet. Add one in Relays & Network.",
+                                        "尚未配置自建中继或私有云节点，请先在「中继与网络」添加节点或导入分享码。",
+                                        "No self-hosted relays or private cloud configured yet. Add one in Relays & Network.",
                                     ))
                                     .text_sm()
                                     .muted();
@@ -427,7 +602,6 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     }
                                 });
                         } else {
-                            let relays = state.self_hosted_relays.clone();
                             if state.selected_relay_idx >= relays.len() {
                                 state.selected_relay_idx = 0;
                             }
@@ -585,6 +759,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         state.refresh_devices();
                     }
                 });
+                render_quick_relay_bar(state, ui);
 
                 if cloud_devices.is_empty() {
                     ui.column()
@@ -750,21 +925,27 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .clicked()
                                         && !state.bookmarks.iter().any(|b| b.addr == peer.addr)
                                     {
-                                        state.bookmarks.push(SavedHostBookmark {
+                                        let bm = SavedHostBookmark {
                                             host_id: peer.beacon.host_id.clone(),
                                             host_name: peer.beacon.host_name.clone(),
                                             addr: peer.addr.clone(),
                                             security_pin: None,
                                             host_identity_pubkey_hex: None,
-                                        });
-                                        kuku_remote_backend::save_bookmarks(
-                                            &backend.data_dir,
-                                            &state.bookmarks,
-                                        );
-                                        state.toast(
-                                            lang.pick("已添加至常用书签", "Bookmark saved"),
-                                            false,
-                                        );
+                                            peer_code: Some(kuku_proto::derive_peer_code(
+                                                &peer.beacon.host_id,
+                                            )),
+                                            updated_at_ms: kuku_remote::now_epoch_ms(),
+                                        };
+                                        match ops::upsert_bookmark(bm, &backend) {
+                                            Ok(list) => {
+                                                state.bookmarks = list;
+                                                state.toast(
+                                                    lang.pick("已添加至常用书签", "Bookmark saved"),
+                                                    false,
+                                                );
+                                            }
+                                            Err(err) => state.toast(err, true),
+                                        }
                                     }
                                 });
                             });
@@ -777,7 +958,18 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         let filtered_bookmarks: Vec<_> = state
             .bookmarks
             .iter()
-            .filter(|b| matches_query(&query, &[&b.host_name, &b.addr, &b.host_id]))
+            .filter(|b| {
+                let code = b.peer_code.as_deref().unwrap_or("");
+                let fmt_code = if code.is_empty() {
+                    String::new()
+                } else {
+                    kuku_proto::format_peer_code(code)
+                };
+                matches_query(
+                    &query,
+                    &[&b.host_name, &b.addr, &b.host_id, code, &fmt_code],
+                )
+            })
             .cloned()
             .collect();
         if !filtered_bookmarks.is_empty() {
@@ -794,6 +986,17 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ));
                     });
                     for bm in filtered_bookmarks {
+                        let subtitle = match bm
+                            .peer_code
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|c| !c.is_empty())
+                        {
+                            Some(code) => {
+                                format!("{}  ·  ID {}", bm.addr, kuku_proto::format_peer_code(code))
+                            }
+                            None => bm.addr.clone(),
+                        };
                         ui.row()
                             .w_fill()
                             .px(12)
@@ -805,7 +1008,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .children(|ui| {
                                 ui.column().w_fill().min_w(0).gap(3).children(|ui| {
                                     ui.text(&bm.host_name).font_semibold().truncate();
-                                    ui.text(&bm.addr).text_sm().muted().mono().truncate();
+                                    ui.text(&subtitle).text_sm().muted().mono().truncate();
                                 });
                                 ui.row().gap(6).items_center().children(|ui| {
                                     if ui
@@ -815,11 +1018,35 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .small()
                                         .loading(connecting)
                                         .clicked()
+                                        && !connecting
                                     {
-                                        state.connect_direct_addr(
-                                            bm.addr.clone(),
-                                            bm.security_pin.clone(),
-                                        );
+                                        if is_demo {
+                                            state.connect_direct_addr(
+                                                bm.addr.clone(),
+                                                bm.security_pin.clone(),
+                                            );
+                                        } else {
+                                            let bm_c = bm.clone();
+                                            let pref_off = (!state
+                                                .preferred_official_relay_id
+                                                .trim()
+                                                .is_empty())
+                                            .then(|| {
+                                                state.preferred_official_relay_id.trim().to_owned()
+                                            });
+                                            let b = Arc::clone(&backend);
+                                            let ui_port = Arc::clone(&state.ui_port);
+                                            let tx = state.tx.clone();
+                                            state.busy_flags.insert("remote_connect", true);
+                                            state.spawn_backend(async move {
+                                                LiteMsg::RemoteConnected(
+                                                    remote_session::connect_bookmark(
+                                                        bm_c, pref_off, b, ui_port, tx,
+                                                    )
+                                                    .await,
+                                                )
+                                            });
+                                        }
                                     }
                                     if ui
                                         .button(lang.pick("删除", "Remove"))
@@ -830,11 +1057,10 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .small()
                                         .clicked()
                                     {
-                                        state.bookmarks.retain(|b| b.host_id != bm.host_id);
-                                        kuku_remote_backend::save_bookmarks(
-                                            &backend.data_dir,
-                                            &state.bookmarks,
-                                        );
+                                        match ops::remove_bookmark(&bm.host_id, &backend) {
+                                            Ok(list) => state.bookmarks = list,
+                                            Err(err) => state.toast(err, true),
+                                        }
                                     }
                                 });
                             });

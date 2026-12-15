@@ -154,6 +154,20 @@ export function computeMatchedSecondDisplayResolution(isMacHost = false): {
     return { width: 1920, height: 1080, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
   }
   const dpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
+  const winW = window.innerWidth || window.screen.width || 1280;
+  const winH = window.innerHeight || window.screen.height || 720;
+  if (Math.min(winW, winH) >= 540) {
+    let w = winW * dpr;
+    let h = winH * dpr;
+    if (w > 3840 || h > 3840) {
+      const scale = Math.min(3840 / w, 3840 / h);
+      w *= scale;
+      h *= scale;
+    }
+    const evenW = Math.max(800, Math.min(3840, Math.round(w / 2) * 2));
+    const evenH = Math.max(600, Math.min(3840, Math.round(h / 2) * 2));
+    return { width: evenW, height: evenH, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
+  }
   const rawW = Math.max(window.screen.width || 1280, window.screen.height || 720) * dpr;
   const rawH = Math.min(window.screen.width || 1280, window.screen.height || 720) * dpr;
   let w = rawW;

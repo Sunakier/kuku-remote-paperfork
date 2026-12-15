@@ -46,7 +46,7 @@ Release builds keep strict legacy-OS baselines (these are enforced in CI):
 
 | Target | Baseline | How it is built and checked |
 |---|---|---|
-| Linux x64 / ARM64 | `glibc <= 2.31` (Ubuntu 20.04, Debian 11, Kylin V10, UOS) | Build inside an `ubuntu:20.04` container, then `python3 scripts/check-linux-glibc.py target/release/kuku-remote-lite --max-glibc 2.31 --max-glibcxx 3.4.28`; package with `scripts/package-linux-lite-deb.sh` |
+| Linux x64 / ARM64 | `glibc <= 2.28` (UOS 20, Kylin V10 SP1, Debian 10+, Ubuntu 20.04+) | Build inside a `debian:10` container, then `python3 scripts/check-linux-glibc.py target/release/kuku-remote-lite --max-glibc 2.28 --max-glibcxx 3.4.25 --max-cxxabi 1.3.11`; package with `scripts/package-linux-lite-deb.sh` |
 | macOS arm64 / x64 | macOS 11 Big Sur | `MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release -p kuku-remote-lite`, then `python3 scripts/check-macos-compat.py --max-minos 11.0 <binary>`; package with `scripts/package-macos-lite-dmg.sh` |
 | Windows x64 | Windows 7 SP1 (no WebView2) | Static CRT + [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) v1.2.3, then `python3 scripts/fix-win7-pe-imports.py` and `python3 scripts/check-win7-pe.py <exe>` (see `.github/workflows/release.yml`) |
 

@@ -156,6 +156,95 @@ pub struct PersistedHostSecuritySettings {
     pub enable_local_upnp: bool,
     #[serde(default)]
     pub require_piv_hardware_controller: bool,
+    #[serde(default)]
+    pub wol_enabled: bool,
+    #[serde(default)]
+    pub wol_selected_macs: Vec<String>,
+    #[serde(default)]
+    pub wol_broadcast_addrs: Vec<String>,
+    #[serde(default)]
+    pub wol_bios_confirmed: bool,
+    #[serde(default)]
+    pub wol_verified_at_ms: u64,
+    #[serde(default)]
+    pub wol_verified_macs: Vec<String>,
+    #[serde(default)]
+    pub wol_verified_os_ready: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostWolConfigState {
+    enabled: bool,
+    selected_macs: Vec<String>,
+    broadcast_addrs: Vec<String>,
+    bios_confirmed: bool,
+    verified_at_ms: u64,
+    verified_macs: Vec<String>,
+    verified_os_ready: bool,
+}
+
+impl HostWolConfigState {
+    fn from_persisted(sec: &PersistedHostSecuritySettings) -> Self {
+        let selected_macs = kuku_proto::cloud::normalize_wol_mac_list(&sec.wol_selected_macs);
+        let broadcast_addrs =
+            kuku_proto::cloud::normalize_wol_broadcast_addrs(&sec.wol_broadcast_addrs);
+        let verified_macs = kuku_proto::cloud::normalize_wol_mac_list(&sec.wol_verified_macs);
+        let verified_ok = sec.wol_verified_at_ms > 0
+            && sec.wol_verified_os_ready
+            && !selected_macs.is_empty()
+            && verified_macs == selected_macs;
+        let active = sec.wol_enabled && sec.wol_bios_confirmed && verified_ok;
+        Self {
+            enabled: active,
+            selected_macs,
+            broadcast_addrs,
+            bios_confirmed: sec.wol_bios_confirmed,
+            verified_at_ms: if verified_ok { sec.wol_verified_at_ms } else { 0 },
+            verified_macs: if verified_ok { verified_macs } else { Vec::new() },
+            verified_os_ready: verified_ok,
+        }
+    }
+
+    fn is_ready_to_enable(&self, macs: &[String], bios_confirmed: bool) -> Result<(), String> {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return Err(
+                "Wake-on-LAN host mode is only supported on Windows, macOS, and Linux.".into(),
+            );
+        }
+        if macs.is_empty() {
+            return Err("wol_macs_required: select at least one physical network adapter".into());
+        }
+        if self.verified_at_ms == 0 || !self.verified_os_ready || self.verified_macs != macs {
+            return Err(
+                "wol_verification_required: run and pass the availability verification test for the selected network adapter(s) first"
+                    .into(),
+            );
+        }
+        if !bios_confirmed {
+            return Err(
+                "wol_bios_confirm_required: confirm BIOS/UEFI & AC power readiness first".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn registration_tuple(&self) -> (bool, Vec<String>, Vec<String>) {
+        if self.enabled
+            && self.bios_confirmed
+            && self.verified_at_ms > 0
+            && self.verified_os_ready
+            && !self.selected_macs.is_empty()
+            && self.verified_macs == self.selected_macs
+        {
+            (
+                true,
+                self.selected_macs.clone(),
+                self.broadcast_addrs.clone(),
+            )
+        } else {
+            (false, Vec::new(), Vec::new())
+        }
+    }
 }
 
 impl Default for PersistedHostSecuritySettings {
@@ -189,6 +278,13 @@ impl Default for PersistedHostSecuritySettings {
             external_wan_port: 0,
             enable_local_upnp: false,
             require_piv_hardware_controller: false,
+            wol_enabled: false,
+            wol_selected_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
+            wol_bios_confirmed: false,
+            wol_verified_at_ms: 0,
+            wol_verified_macs: Vec::new(),
+            wol_verified_os_ready: false,
         }
     }
 }
@@ -432,6 +528,7 @@ pub struct LocalAgentHostBackend {
     external_wan_port: AtomicU16,
     enable_local_upnp: AtomicBool,
     require_piv_hardware_controller: AtomicBool,
+    wol_config: RwLock<HostWolConfigState>,
     targets_policy_epoch: AtomicU64,
     host_identity_key: Option<HostIdentityKeypair>,
     pty_mgr: PtySessionManager,
@@ -518,7 +615,11 @@ impl LocalAgentHostBackend {
         staging_dir: PathBuf,
         initial_bound_user_id: Option<String>,
     ) -> Self {
-        let _ = fs::create_dir_all(&staging_dir);
+        let portable_or_ro = kuku_remote::portable::is_portable_mode()
+            || kuku_remote::portable::is_read_only_portable();
+        if !portable_or_ro {
+            let _ = fs::create_dir_all(&staging_dir);
+        }
         let width = 360u32;
         let height = 640u32;
         let mut standby = vec![16u8; (width * height * 4) as usize];
@@ -564,10 +665,13 @@ impl LocalAgentHostBackend {
             _ => staging_dir.clone(),
         };
         let security_config_file = host_data_dir.join("host_security.json");
-        let loaded_sec_opt: Option<PersistedHostSecuritySettings> =
+        let loaded_sec_opt: Option<PersistedHostSecuritySettings> = if portable_or_ro {
+            None
+        } else {
             fs::read_to_string(&security_config_file)
                 .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok());
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+        };
         let initial_filesystem_scope = match loaded_sec_opt.as_ref() {
             Some(s) => normalize_host_filesystem_scope(&s.filesystem_scope, &os_platform),
             None => normalize_host_filesystem_scope("", &os_platform),
@@ -579,27 +683,32 @@ impl LocalAgentHostBackend {
             });
         saved_sec.filesystem_scope = initial_filesystem_scope.clone();
         let mut sec_pin_needs_migration = false;
-        let decrypted_pin = saved_sec
-            .security_pin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|raw| match crate::pin_vault::open_pin(&host_data_dir, raw) {
-                Ok((plain, was_cleartext)) => {
-                    if was_cleartext {
-                        sec_pin_needs_migration = true;
+        let decrypted_pin = if portable_or_ro {
+            None
+        } else {
+            saved_sec
+                .security_pin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| match crate::pin_vault::open_pin(&host_data_dir, raw) {
+                    Ok((plain, was_cleartext)) => {
+                        if was_cleartext {
+                            sec_pin_needs_migration = true;
+                        }
+                        if plain.is_empty() { None } else { Some(plain) }
                     }
-                    if plain.is_empty() { None } else { Some(plain) }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to decrypt host_security.json security_pin; clearing unreadable entry"
-                    );
-                    None
-                }
-            });
-        if sec_pin_needs_migration
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to decrypt host_security.json security_pin; clearing unreadable entry"
+                        );
+                        None
+                    }
+                })
+        };
+        if !portable_or_ro
+            && sec_pin_needs_migration
             && let Some(ref plain_pin) = decrypted_pin
             && let Ok(sealed) = crate::pin_vault::seal_pin(&host_data_dir, plain_pin)
         {
@@ -612,11 +721,19 @@ impl LocalAgentHostBackend {
                 }
             });
         }
-        let host_identity_key = HostIdentityKeypair::load_or_generate(&host_data_dir)
-            .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
-            .ok();
-        let trusted_controllers = kuku_remote::TrustedControllerVault::load_or_create(&host_data_dir)
-            .unwrap_or_else(|_| kuku_remote::TrustedControllerVault::in_memory());
+        let host_identity_key = if portable_or_ro {
+            Some(HostIdentityKeypair::generate_ephemeral())
+        } else {
+            HostIdentityKeypair::load_or_generate(&host_data_dir)
+                .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
+                .ok()
+        };
+        let trusted_controllers = if portable_or_ro {
+            kuku_remote::TrustedControllerVault::in_memory()
+        } else {
+            kuku_remote::TrustedControllerVault::load_or_create(&host_data_dir)
+                .unwrap_or_else(|_| kuku_remote::TrustedControllerVault::in_memory())
+        };
         let initial_dynamic_enabled = saved_sec.dynamic_token_enabled;
         let initial_host_name = saved_sec
             .custom_device_name
@@ -699,6 +816,7 @@ impl LocalAgentHostBackend {
             external_wan_host: RwLock::new(sanitized_wan_host),
             external_wan_port: AtomicU16::new(saved_sec.external_wan_port),
             enable_local_upnp: AtomicBool::new(saved_sec.enable_local_upnp),
+            wol_config: RwLock::new(HostWolConfigState::from_persisted(&saved_sec)),
             targets_policy_epoch: AtomicU64::new(0),
             host_identity_key,
             pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
@@ -1013,9 +1131,7 @@ impl LocalAgentHostBackend {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.trim().is_empty())
                         {
-                            let stop_all = reason == "notification_stop_button"
-                                || reason == "media_projection_stopped";
-                            ui.stop_agent_sessions(stop_all, reason);
+                            backend.handle_android_disconnect_reason(&*ui, reason);
                             continue;
                         }
                     }
@@ -1192,6 +1308,11 @@ impl LocalAgentHostBackend {
         pin: Option<String>,
         custom_device_name: Option<String>,
     ) {
+        if kuku_remote::portable::is_portable_mode()
+            || kuku_remote::portable::is_read_only_portable()
+        {
+            return;
+        }
         let host_data_dir = self
             .security_config_file
             .parent()
@@ -1201,6 +1322,11 @@ impl LocalAgentHostBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|raw| crate::pin_vault::seal_pin(host_data_dir, raw).ok());
+        let wol_state = self
+            .wol_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let cfg = PersistedHostSecuritySettings {
             custom_device_name,
             security_pin: sealed_pin,
@@ -1238,6 +1364,13 @@ impl LocalAgentHostBackend {
             require_piv_hardware_controller: self
                 .require_piv_hardware_controller
                 .load(Ordering::SeqCst),
+            wol_enabled: wol_state.enabled,
+            wol_selected_macs: wol_state.selected_macs,
+            wol_broadcast_addrs: wol_state.broadcast_addrs,
+            wol_bios_confirmed: wol_state.bios_confirmed,
+            wol_verified_at_ms: wol_state.verified_at_ms,
+            wol_verified_macs: wol_state.verified_macs,
+            wol_verified_os_ready: wol_state.verified_os_ready,
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
@@ -1299,6 +1432,78 @@ impl LocalAgentHostBackend {
         }
         self.persist_security_settings();
         self.notify_guard_ui_changed();
+    }
+
+    pub fn record_wol_verification(
+        &self,
+        verified_at_ms: u64,
+        verified_macs: Vec<String>,
+        broadcast_addrs: Vec<String>,
+        os_ready: bool,
+    ) {
+        let norm_macs = kuku_proto::cloud::normalize_wol_mac_list(&verified_macs);
+        let norm_bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&broadcast_addrs);
+        if let Ok(mut g) = self.wol_config.write() {
+            g.verified_at_ms = if os_ready && !norm_macs.is_empty() {
+                verified_at_ms
+            } else {
+                0
+            };
+            g.verified_macs = if os_ready { norm_macs.clone() } else { Vec::new() };
+            g.verified_os_ready = os_ready && !norm_macs.is_empty();
+            if os_ready && !norm_macs.is_empty() {
+                g.selected_macs = norm_macs;
+            }
+            if !norm_bcasts.is_empty() {
+                g.broadcast_addrs = norm_bcasts;
+            }
+            if !g.verified_os_ready || g.selected_macs != g.verified_macs {
+                g.enabled = false;
+            }
+        }
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn set_wol_config(
+        &self,
+        enabled: bool,
+        selected_macs: Vec<String>,
+        broadcast_addrs: Vec<String>,
+        bios_confirmed: bool,
+    ) -> Result<(), String> {
+        let norm_macs = kuku_proto::cloud::normalize_wol_mac_list(&selected_macs);
+        let norm_bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&broadcast_addrs);
+        {
+            let mut g = self
+                .wol_config
+                .write()
+                .map_err(|_| "wol_config lock poisoned".to_owned())?;
+            if enabled {
+                g.is_ready_to_enable(&norm_macs, bios_confirmed)?;
+            } else if g.verified_macs != norm_macs {
+                g.verified_at_ms = 0;
+                g.verified_macs.clear();
+                g.verified_os_ready = false;
+            }
+            g.enabled = enabled;
+            g.selected_macs = norm_macs;
+            g.broadcast_addrs = norm_bcasts;
+            g.bios_confirmed = bios_confirmed;
+        }
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+        Ok(())
+    }
+
+    pub fn wol_registration_tuple(&self) -> (bool, Vec<String>, Vec<String>) {
+        if self.os_platform == "android" || self.os_platform == "ios" {
+            return (false, Vec::new(), Vec::new());
+        }
+        self.wol_config
+            .read()
+            .map(|g| g.registration_tuple())
+            .unwrap_or((false, Vec::new(), Vec::new()))
     }
 
     fn current_port_mapping_scope(&self) -> String {
@@ -1772,9 +1977,7 @@ impl LocalAgentHostBackend {
                 .filter(|s| !s.trim().is_empty())
                 && let Some(ui) = self.ui_port.read().ok().and_then(|g| g.clone())
             {
-                let stop_all = reason == "notification_stop_button"
-                    || reason == "media_projection_stopped";
-                ui.stop_agent_sessions(stop_all, reason);
+                self.handle_android_disconnect_reason(&*ui, reason);
             }
         }
     }
@@ -1827,6 +2030,24 @@ impl LocalAgentHostBackend {
         kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn set_require_piv_hardware_controller(&self, required: bool) {
+        self.require_piv_hardware_controller
+            .store(required, Ordering::SeqCst);
+        kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.persist_security_settings();
+        self.record_local_audit(
+            if required {
+                "require_piv_hardware_controller_enabled"
+            } else {
+                "require_piv_hardware_controller_disabled"
+            },
+            "local_ui",
+            None,
+        );
         self.notify_guard_ui_changed();
     }
 
@@ -2549,6 +2770,31 @@ impl LocalAgentHostBackend {
         self.has_static_pin() || self.effective_dynamic_token_enabled()
     }
 
+    #[cfg(any(target_os = "android", test))]
+    fn should_stop_all_host_for_disconnect_reason(reason: &str) -> bool {
+        reason == "notification_stop_button"
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn handle_android_disconnect_reason(&self, ui: &dyn crate::ui_port::UiPort, reason: &str) {
+        let stop_all = Self::should_stop_all_host_for_disconnect_reason(reason);
+        if reason == "media_projection_stopped" {
+            self.android_capturing.store(false, Ordering::Relaxed);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "agent.host",
+                "MediaProjection stopped by OS; disconnecting active sessions while preserving host standby",
+            );
+        } else if stop_all {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "agent.host",
+                "notification_stop_button pressed; stopping all host sessions and standby",
+            );
+        }
+        ui.stop_agent_sessions(stop_all, reason);
+    }
+
     #[cfg(target_os = "android")]
     fn sync_android_blackout(&self, enabled: bool) {
         let _ = self.call_android_agent_plugin(
@@ -2762,6 +3008,11 @@ impl LocalAgentHostBackend {
         };
         let pending_approval = self.current_pending_approval_view();
         let has_custom_pwd = self.has_static_pin();
+        let wol_state = self
+            .wol_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
         AgentHostStatusView {
             supported: cfg!(any(
@@ -2844,6 +3095,16 @@ impl LocalAgentHostBackend {
             external_wan_port: self.external_wan_port.load(Ordering::SeqCst),
             enable_local_upnp: self.enable_local_upnp.load(Ordering::SeqCst),
             upnp_mapped_addr: kuku_remote::portmap::active_portmap_summary(),
+            wol_enabled: wol_state.enabled,
+            wol_selected_macs: wol_state.selected_macs,
+            wol_broadcast_addrs: wol_state.broadcast_addrs,
+            wol_bios_confirmed: wol_state.bios_confirmed,
+            wol_verified_at_ms: wol_state.verified_at_ms,
+            wol_verified_macs: wol_state.verified_macs,
+            wol_verified_os_ready: wol_state.verified_os_ready,
+            require_piv_hardware_controller: self
+                .require_piv_hardware_controller
+                .load(Ordering::SeqCst),
         }
     }
 
@@ -3234,6 +3495,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn requires_pin(&self) -> bool {
         LocalAgentHostBackend::requires_pin(self)
+    }
+
+    fn wol_registration_config(&self) -> (bool, Vec<String>, Vec<String>) {
+        self.wol_registration_tuple()
     }
 
     fn has_credential_auth(&self) -> bool {
@@ -4727,6 +4992,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn set_blackout_keepawake(&self, _target_id: &str, enabled: bool) -> Result<(), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        #[cfg(target_os = "android")]
+        if enabled {
+            return Err(
+                "CAPABILITY_UNSUPPORTED: Android 系统录屏无法排除本地黑屏遮罩，手机被控端暂不支持隐私防窥黑屏"
+                    .into(),
+            );
         }
         self.blackout_enabled.store(enabled, Ordering::SeqCst);
         #[cfg(target_os = "android")]
@@ -8592,7 +8864,7 @@ mod tests {
         let android = caps.android.as_ref().expect("android caps");
         assert!(!android.supports_root_su);
         assert!(!android.supports_vm_lifecycle);
-        assert!(android.supports_amoled_blackout_keepawake);
+        assert!(!android.supports_amoled_blackout_keepawake);
         assert!(
             backend
                 .clone_target("primary", None)
@@ -9987,7 +10259,11 @@ mod tests {
             "kuku-clip-cloak-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let _ = fs::create_dir_all(&staging_dir);
+        let portable_or_ro = kuku_remote::portable::is_portable_mode()
+            || kuku_remote::portable::is_read_only_portable();
+        if !portable_or_ro {
+            let _ = fs::create_dir_all(&staging_dir);
+        }
         let backend = LocalAgentHostBackend::new(
             "host-clip-1".into(),
             "Clip Host".into(),
@@ -10372,6 +10648,151 @@ mod tests {
             "tombstone should have been cleared once newer lease succeeded"
         );
 
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn wol_host_config_enforces_verification_and_bios_gate() {
+        let staging = temp_staging_dir("wol-gate");
+        let backend = LocalAgentHostBackend::new(
+            "host-wol-gate".into(),
+            "WoL Gate Host".into(),
+            "windows".into(),
+            staging.clone(),
+            Some("user-1".into()),
+        );
+
+        assert_eq!(backend.wol_registration_tuple(), (false, vec![], vec![]));
+        assert!(!backend.status_view().wol_enabled);
+
+        let mac = "AA:BB:CC:DD:EE:01".to_owned();
+        let err_unverified = backend
+            .set_wol_config(true, vec![mac.clone()], vec!["192.168.1.255".into()], true)
+            .unwrap_err();
+        assert!(err_unverified.contains("wol_verification_required"));
+
+        backend.record_wol_verification(
+            1_700_000_000_000,
+            vec![mac.clone()],
+            vec!["192.168.1.255".into()],
+            true,
+        );
+
+        let err_bios = backend
+            .set_wol_config(true, vec![mac.clone()], vec!["192.168.1.255".into()], false)
+            .unwrap_err();
+        assert!(err_bios.contains("wol_bios_confirm_required"));
+
+        let err_mismatch = backend
+            .set_wol_config(true, vec!["AA:BB:CC:DD:EE:02".into()], vec![], true)
+            .unwrap_err();
+        assert!(err_mismatch.contains("wol_verification_required"));
+
+        backend
+            .set_wol_config(true, vec![mac.clone()], vec!["192.168.1.255".into()], true)
+            .expect("verified + bios_confirmed must succeed");
+        assert_eq!(
+            backend.wol_registration_tuple(),
+            (true, vec![mac.clone()], vec!["192.168.1.255".to_owned()])
+        );
+        assert!(backend.status_view().wol_enabled);
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-wol-gate".into(),
+            "WoL Gate Host".into(),
+            "windows".into(),
+            staging.clone(),
+            Some("user-1".into()),
+        );
+        assert_eq!(
+            reloaded.wol_registration_tuple(),
+            (true, vec![mac.clone()], vec!["192.168.1.255".to_owned()])
+        );
+
+        reloaded
+            .set_wol_config(false, vec![mac.clone()], vec!["192.168.1.255".into()], true)
+            .unwrap();
+        assert_eq!(reloaded.wol_registration_tuple(), (false, vec![], vec![]));
+
+        // Switching verified NIC from MAC A to MAC B must overwrite selected_macs in status_view
+        // and require explicit re-enable with BIOS confirmation for MAC B.
+        let mac_b = "AA:BB:CC:DD:EE:02".to_owned();
+        reloaded.record_wol_verification(
+            1_700_000_000_500,
+            vec![mac_b.clone()],
+            vec!["192.168.2.255".into()],
+            true,
+        );
+        let switched_view = reloaded.status_view();
+        assert_eq!(switched_view.wol_selected_macs, vec![mac_b.clone()]);
+        assert_eq!(switched_view.wol_verified_macs, vec![mac_b.clone()]);
+        assert!(!switched_view.wol_enabled);
+
+        reloaded
+            .set_wol_config(true, vec![mac_b.clone()], vec!["192.168.2.255".into()], true)
+            .unwrap();
+        assert_eq!(
+            reloaded.wol_registration_tuple(),
+            (true, vec![mac_b], vec!["192.168.2.255".to_owned()])
+        );
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn media_projection_stopped_disconnects_sessions_without_killing_host_standby() {
+        struct RecordingUiPort {
+            calls: Mutex<Vec<(bool, String)>>,
+        }
+        impl crate::ui_port::UiPort for RecordingUiPort {
+            fn emit_json(&self, _event: &str, _payload: serde_json::Value) {}
+            fn request_exit(&self, _code: i32) {}
+            fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push((stop_all, reason.to_owned()));
+                }
+            }
+        }
+
+        assert!(LocalAgentHostBackend::should_stop_all_host_for_disconnect_reason(
+            "notification_stop_button"
+        ));
+        assert!(!LocalAgentHostBackend::should_stop_all_host_for_disconnect_reason(
+            "media_projection_stopped"
+        ));
+        assert!(!LocalAgentHostBackend::should_stop_all_host_for_disconnect_reason(
+            "vol_down_double_press"
+        ));
+
+        let staging = temp_staging_dir("mp-stop-retain");
+        let backend = LocalAgentHostBackend::new(
+            "android-mp-1".into(),
+            "Test Phone".into(),
+            "android".into(),
+            staging.clone(),
+            Some("owner-mp".into()),
+        );
+        backend.mark_hosting_remembered(true);
+        backend.android_capturing.store(true, Ordering::Relaxed);
+        let ui = RecordingUiPort {
+            calls: Mutex::new(Vec::new()),
+        };
+
+        backend.handle_android_disconnect_reason(&ui, "media_projection_stopped");
+        assert!(!backend.android_capturing.load(Ordering::Relaxed));
+        assert!(backend.hosting_remembered.load(Ordering::SeqCst));
+        let recorded = ui.calls.lock().unwrap().clone();
+        assert_eq!(recorded, vec![(false, "media_projection_stopped".to_owned())]);
+
+        backend.handle_android_disconnect_reason(&ui, "notification_stop_button");
+        let recorded = ui.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (false, "media_projection_stopped".to_owned()),
+                (true, "notification_stop_button".to_owned()),
+            ]
+        );
         let _ = fs::remove_dir_all(&staging);
     }
 }

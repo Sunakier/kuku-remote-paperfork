@@ -66,6 +66,7 @@ import {
 import type { AppLockConfig } from "./MobileAppLockOverlay";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
+import { HostWolConfigCard } from "./HostWolConfigCard";
 import {
   AddSelfHostedRelayModal,
   RelayBundleExportModal,
@@ -698,35 +699,45 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     }
   }, [proxyMode, proxyCustomUrl, proxyControlPlaneOnly, proxyBypassHosts]);
 
-  const handleSaveNetworkProxy = useCallback(async () => {
-    if (isWebControllerRuntime()) return;
-    setProxyError(null);
-    setProxySavedNotice(false);
-    setProxySaving(true);
-    try {
-      const saved = await remoteApi.setNetworkProxySettings({
-        mode: proxyMode,
-        customUrl: proxyCustomUrl.trim(),
-        controlPlaneOnly: proxyControlPlaneOnly,
-        bypassHosts: proxyBypassHosts.trim(),
-      });
-      applyLoadedProxyView(saved, true);
-      setProxySavedNotice(true);
-      onShowToast?.(t("networkProxy.savedToast"));
-    } catch (err) {
-      setProxyError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setProxySaving(false);
-    }
-  }, [
-    proxyMode,
-    proxyCustomUrl,
-    proxyControlPlaneOnly,
-    proxyBypassHosts,
-    applyLoadedProxyView,
-    onShowToast,
-    t,
-  ]);
+  const handleSaveNetworkProxy = useCallback(
+    async (overrideMode?: NetworkProxyMode) => {
+      if (isWebControllerRuntime()) return;
+      const targetMode = overrideMode ?? proxyMode;
+      setProxyError(null);
+      setProxySavedNotice(false);
+      setProxySaving(true);
+      try {
+        const saved = await remoteApi.setNetworkProxySettings({
+          mode: targetMode,
+          customUrl: proxyCustomUrl.trim(),
+          controlPlaneOnly: proxyControlPlaneOnly,
+          bypassHosts: proxyBypassHosts.trim(),
+        });
+        applyLoadedProxyView(saved, true);
+        setProxySavedNotice(true);
+        onShowToast?.(
+          targetMode === "direct"
+            ? t("networkProxy.directAppliedToast")
+            : targetMode === "system"
+            ? t("networkProxy.systemAppliedToast")
+            : t("networkProxy.savedToast")
+        );
+      } catch (err) {
+        setProxyError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setProxySaving(false);
+      }
+    },
+    [
+      proxyMode,
+      proxyCustomUrl,
+      proxyControlPlaneOnly,
+      proxyBypassHosts,
+      applyLoadedProxyView,
+      onShowToast,
+      t,
+    ]
+  );
 
   const applyUiPrefsToState = useCallback((prefs?: UiPreferencesView | null) => {
     if (!prefs) return;
@@ -1536,6 +1547,240 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     background: "var(--bg-elevated)",
     border: "1px solid var(--border-subtle)",
     cursor: "pointer",
+  };
+
+  const renderHostMinDirectEncryptionButtons = (compact = false) => (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: compact
+          ? "repeat(3, minmax(0, 1fr))"
+          : "repeat(auto-fit, minmax(min(100%, 145px), 1fr))",
+        gap: 6,
+      }}
+    >
+      {(
+        [
+          { mode: "none" as DirectCipherMode, label: t("kuku.hostMinDirectEncNone") },
+          { mode: "weak" as DirectCipherMode, label: t("kuku.hostMinDirectEncWeak") },
+          { mode: "full" as DirectCipherMode, label: t("kuku.hostMinDirectEncFull") },
+        ] as const
+      ).map((opt) => {
+        const active = hostMinDirectEncryptionMode === opt.mode;
+        return (
+          <Button
+            key={opt.mode}
+            type="button"
+            size="sm"
+            variant={active ? "default" : "outline"}
+            aria-pressed={active}
+            style={{
+              height: "auto",
+              minHeight: compact ? 30 : 34,
+              padding: compact ? "5px 8px" : "7px 10px",
+              fontSize: compact ? 11 : 12,
+              whiteSpace: "normal",
+              lineHeight: 1.25,
+            }}
+            onClick={() =>
+              void handleSaveRouteAndRelayPrefs({
+                hostMinDirectEncryptionMode: opt.mode,
+              })
+            }
+          >
+            {opt.label}
+          </Button>
+        );
+      })}
+    </div>
+  );
+
+  const renderDirectEncryptionCard = () => {
+    const activeShort =
+      isWebControllerRuntime() || directEncryptionMode === "full"
+        ? t("stage.encFullShort")
+        : directEncryptionMode === "none"
+          ? t("stage.encNoneShort")
+          : t("stage.encWeakShort");
+    return (
+      <Card
+        className="overflow-visible p-5 shadow-none"
+        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+            {t("relayQoS.directEncTitle")}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="kr-status-pill online">{activeShort}</span>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                padding: "2px 8px",
+                borderRadius: 999,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {t("relayQoS.relayLockedFullBadge")}
+            </span>
+          </div>
+        </div>
+        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+          {t("relayQoS.directEncDesc")}
+        </div>
+
+        {isWebControllerRuntime() ? (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: 12,
+              color: "var(--text-secondary)",
+              lineHeight: 1.5,
+            }}
+          >
+            {t("relayQoS.webRelayFullOnlyNote")}
+          </div>
+        ) : (
+          <>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 175px), 1fr))",
+                gap: 8,
+              }}
+            >
+              {(
+                [
+                  {
+                    mode: "weak" as DirectCipherMode,
+                    title: t("relayQoS.directEncWeakTitle"),
+                    desc: t("relayQoS.directEncWeakDesc"),
+                  },
+                  {
+                    mode: "none" as DirectCipherMode,
+                    title: t("relayQoS.directEncNoneTitle"),
+                    desc: t("relayQoS.directEncNoneDesc"),
+                  },
+                  {
+                    mode: "full" as DirectCipherMode,
+                    title: t("relayQoS.directEncFullTitle"),
+                    desc: t("relayQoS.directEncFullDesc"),
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = directEncryptionMode === opt.mode;
+                return (
+                  <Button
+                    key={opt.mode}
+                    type="button"
+                    variant={active ? "default" : "outline"}
+                    aria-pressed={active}
+                    style={{
+                      height: "auto",
+                      padding: "9px 11px",
+                      justifyContent: "flex-start",
+                      textAlign: "left",
+                      whiteSpace: "normal",
+                      flexDirection: "column",
+                      alignItems: "flex-start",
+                      gap: 2,
+                    }}
+                    onClick={() =>
+                      void handleSaveRouteAndRelayPrefs({
+                        directEncryptionMode: opt.mode,
+                      })
+                    }
+                  >
+                    <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        opacity: active ? 0.92 : 0.72,
+                        fontWeight: 400,
+                      }}
+                    >
+                      {opt.desc}
+                    </span>
+                  </Button>
+                );
+              })}
+            </div>
+
+            {directEncryptionMode === "none" && (
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  paddingTop: 6,
+                  cursor: "pointer",
+                }}
+              >
+                <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("relayQoS.allowWanP2pUnencTitle")}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    {t("relayQoS.allowWanP2pUnencDesc")}
+                  </span>
+                </span>
+                <Switch
+                  checked={allowWanP2pUnencrypted}
+                  onCheckedChange={(checked) =>
+                    void handleSaveRouteAndRelayPrefs({
+                      allowWanP2pUnencrypted: checked,
+                    })
+                  }
+                />
+              </label>
+            )}
+          </>
+        )}
+
+        {agentHostStatus?.supported && (
+          <div
+            style={{
+              paddingTop: 10,
+              borderTop: "1px solid var(--border-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {t("kuku.hostMinDirectEncTitle")}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
+                {t("kuku.hostMinDirectEncDesc")}
+              </div>
+            </div>
+            {renderHostMinDirectEncryptionButtons()}
+          </div>
+        )}
+      </Card>
+    );
   };
 
   return (
@@ -2980,6 +3225,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             key={opt.id}
                             type="button"
                             variant="outline" size="sm"
+                            disabled={proxySaving}
                             style={{
                               flex: "1 1 130px",
                               minHeight: 34,
@@ -2990,10 +3236,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                             onClick={() => {
                               setProxyMode(opt.id);
-                              setProxyDirty(true);
                               setProxyError(null);
                               setProxyTestResult(null);
                               setProxySavedNotice(false);
+                              if (opt.id === "direct" || opt.id === "system") {
+                                setProxyDirty(false);
+                                void handleSaveNetworkProxy(opt.id);
+                              } else {
+                                setProxyDirty(true);
+                              }
                             }}
                           >
                             {opt.label}
@@ -3068,6 +3319,47 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         >
                           {t("networkProxy.refreshSystemBtn")}
                         </Button>
+                      </div>
+                    )}
+
+                    {/* Direct mode confirmation & OS TUN/VPN note */}
+                    {proxyMode === "direct" && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          padding: "9px 11px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                          fontSize: 12,
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontWeight: 600,
+                            color: "var(--text-strong)",
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              background: "var(--online)",
+                            }}
+                          />
+                          <span>{t("networkProxy.directStatusTitle")}</span>
+                        </div>
+                        <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                          {t("networkProxy.directStatusDesc")}
+                        </span>
                       </div>
                     )}
 
@@ -3338,6 +3630,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
               </SettingsDisclosure>
 
+              {/* LAN & P2P Direct Encryption Card (always expanded) */}
+              {renderDirectEncryptionCard()}
+
               {/* Connection Route & Anti-Carrier QoS Card */}
               <SettingsDisclosure
                 icon={Route}
@@ -3346,9 +3641,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 defaultOpen={
                   connectionRouteMode === "force_relay" ||
                   relayTransportMode === "tcp_ws_only" ||
-                  relayDisableDscp ||
-                  directEncryptionMode !== "weak" ||
-                  allowWanP2pUnencrypted
+                  relayDisableDscp
                 }
               >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -3496,118 +3789,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }
                     />
                   </label>
-
-                  {!isWebControllerRuntime() && (
-                    <>
-                      <div style={{ paddingTop: 10, borderTop: "1px solid var(--border-subtle)" }}>
-                        <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-                          {t("relayQoS.directEncTitle")}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
-                          {t("relayQoS.directEncDesc")}
-                        </div>
-                      </div>
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 175px), 1fr))",
-                          gap: 8,
-                        }}
-                      >
-                        {(
-                          [
-                            {
-                              mode: "weak" as DirectCipherMode,
-                              title: t("relayQoS.directEncWeakTitle"),
-                              desc: t("relayQoS.directEncWeakDesc"),
-                            },
-                            {
-                              mode: "none" as DirectCipherMode,
-                              title: t("relayQoS.directEncNoneTitle"),
-                              desc: t("relayQoS.directEncNoneDesc"),
-                            },
-                            {
-                              mode: "full" as DirectCipherMode,
-                              title: t("relayQoS.directEncFullTitle"),
-                              desc: t("relayQoS.directEncFullDesc"),
-                            },
-                          ] as const
-                        ).map((opt) => {
-                          const active = directEncryptionMode === opt.mode;
-                          return (
-                            <Button
-                              key={opt.mode}
-                              type="button"
-                              variant={active ? "default" : "outline"}
-                              aria-pressed={active}
-                              style={{
-                                height: "auto",
-                                padding: "9px 11px",
-                                justifyContent: "flex-start",
-                                textAlign: "left",
-                                whiteSpace: "normal",
-                                flexDirection: "column",
-                                alignItems: "flex-start",
-                                gap: 2,
-                              }}
-                              onClick={() =>
-                                void handleSaveRouteAndRelayPrefs({
-                                  directEncryptionMode: opt.mode,
-                                })
-                              }
-                            >
-                              <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
-                              <span
-                                style={{
-                                  fontSize: 11,
-                                  opacity: active ? 0.92 : 0.72,
-                                  fontWeight: 400,
-                                }}
-                              >
-                                {opt.desc}
-                              </span>
-                            </Button>
-                          );
-                        })}
-                      </div>
-
-                      {directEncryptionMode === "none" && (
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "flex-start",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            paddingTop: 6,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("relayQoS.allowWanP2pUnencTitle")}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 11.5,
-                                color: "var(--text-secondary)",
-                                lineHeight: 1.45,
-                              }}
-                            >
-                              {t("relayQoS.allowWanP2pUnencDesc")}
-                            </span>
-                          </span>
-                          <Switch
-                            checked={allowWanP2pUnencrypted}
-                            onCheckedChange={(checked) =>
-                              void handleSaveRouteAndRelayPrefs({
-                                allowWanP2pUnencrypted: checked,
-                              })
-                            }
-                          />
-                        </label>
-                      )}
-                    </>
-                  )}
                 </Card>
               </SettingsDisclosure>
 
@@ -3896,6 +4077,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   />
                 </label>
               </Card>
+
+              {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
+              {renderDirectEncryptionCard()}
 
               {agentHostStatus?.supported &&
                 (() => {
@@ -4890,6 +5074,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
+                      {!isMobile && !isWebControllerRuntime() && agentHostStatus.supported && (
+                        <HostWolConfigCard
+                          agentHostStatus={agentHostStatus}
+                          onRefreshAgentStatus={onRefreshAgentStatus}
+                          onShowToast={onShowToast}
+                          t={t}
+                        />
+                      )}
+
                       {!isMobile && props.onUpdatePortMappingOptions && (
                         <div
                           style={{
@@ -5111,24 +5304,25 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 />
                               </label>
 
-                              <label style={desktopToggleTileStyle}>
+                              <div
+                                style={{
+                                  ...desktopToggleTileStyle,
+                                  flexDirection: "column",
+                                  alignItems: "stretch",
+                                  cursor: "default",
+                                  gap: 8,
+                                }}
+                              >
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.forbidUnencryptedDirectTitle")}
+                                    {t("kuku.hostMinDirectEncTitle")}
                                   </div>
                                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.forbidUnencryptedDirectDesc")}
+                                    {t("kuku.hostMinDirectEncDesc")}
                                   </div>
                                 </div>
-                                <Switch
-                                  checked={hostMinDirectEncryptionMode !== "none"}
-                                  onCheckedChange={(checked) =>
-                                    void handleSaveRouteAndRelayPrefs({
-                                      hostMinDirectEncryptionMode: checked ? "weak" : "none",
-                                    })
-                                  }
-                                />
-                              </label>
+                                {renderHostMinDirectEncryptionButtons(true)}
+                              </div>
 
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
@@ -5748,32 +5942,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.forbidUnencryptedDirectTitle")}
+                                  {t("kuku.hostMinDirectEncTitle")}
                                 </div>
                                 <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.forbidUnencryptedDirectDesc")}
+                                  {t("kuku.hostMinDirectEncDesc")}
                                 </div>
                               </div>
-                              <Switch
-                                checked={hostMinDirectEncryptionMode !== "none"}
-                                onCheckedChange={(checked) =>
-                                  void handleSaveRouteAndRelayPrefs({
-                                    hostMinDirectEncryptionMode: checked ? "weak" : "none",
-                                  })
-                                }
-                              />
-                            </label>
+                              {renderHostMinDirectEncryptionButtons(true)}
+                            </div>
 
                             <label
                               style={{

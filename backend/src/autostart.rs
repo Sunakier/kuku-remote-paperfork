@@ -535,6 +535,9 @@ pub fn get_macos_prelogin_status() -> MacosPreloginStatus {
 }
 
 pub fn install_macos_prelogin_service(user_data_dir: &Path) -> Result<MacosPreloginStatus, String> {
+    if kuku_remote::portable::is_portable_mode() {
+        return Err("便携模式下禁止安装宿主机系统服务".into());
+    }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;

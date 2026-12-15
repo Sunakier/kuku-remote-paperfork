@@ -2,6 +2,7 @@
 //! for `kuku-remote-lite` (`docs/22` §3–§6).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cpui::{IconName, Ui};
 use kuku_proto::SyncPolicy;
@@ -9,7 +10,71 @@ use kuku_remote_backend::piv_auth::{
     self, PivProvisionRequest, PivUnlockRequest,
 };
 
-use crate::state::{LiteAppState, LiteMsg};
+use crate::state::{Lang, LiteAppState, LiteMsg};
+
+fn trigger_piv_detect(state: &mut LiteAppState, now_ms: u64) {
+    state.last_piv_poll_ms = now_ms;
+    state.set_busy("piv_detect", true);
+    state.spawn_backend(async move {
+        LiteMsg::PivCard(piv_auth::detect_piv_card_async().await)
+    });
+}
+
+fn trigger_piv_unlock(state: &mut LiteAppState, backend: &Arc<kuku_remote_backend::RemoteAppState>) {
+    let pin = state.piv_pin_input.clone();
+    kuku_remote::zeroize_string(&mut state.piv_pin_input);
+    let force_retry = state.piv_force_retry;
+    let pass = (!state.piv_sync_passphrase.trim().is_empty())
+        .then(|| state.piv_sync_passphrase.clone());
+    let b = Arc::clone(backend);
+    state.set_busy("piv_unlock", true);
+    state.spawn_backend(async move {
+        let res = piv_auth::unlock_with_piv(
+            &b,
+            Arc::clone(&b) as Arc<dyn piv_auth::PivStateHost>,
+            PivUnlockRequest {
+                pin,
+                force_retry,
+                passphrase_opt: pass,
+                cloud_url_override: None,
+            },
+        )
+        .await;
+        LiteMsg::PivUnlocked(res)
+    });
+}
+
+fn format_last_sync_summary(lang: Lang, last_sync_at_ms: u64) -> String {
+    if last_sync_at_ms == 0 {
+        return lang.pick("尚未执行云同步", "Never synced").to_owned();
+    }
+    let elapsed_secs = kuku_remote::now_epoch_ms()
+        .saturating_sub(last_sync_at_ms)
+        / 1000;
+    if elapsed_secs < 5 {
+        lang.pick("刚刚已同步", "Just now").to_owned()
+    } else if elapsed_secs < 60 {
+        if lang == Lang::Zh {
+            format!("{elapsed_secs} 秒前")
+        } else {
+            format!("{elapsed_secs}s ago")
+        }
+    } else if elapsed_secs < 3600 {
+        let mins = elapsed_secs / 60;
+        if lang == Lang::Zh {
+            format!("{mins} 分钟前")
+        } else {
+            format!("{mins}m ago")
+        }
+    } else {
+        let hours = elapsed_secs / 3600;
+        if lang == Lang::Zh {
+            format!("{hours} 小时前")
+        } else {
+            format!("{hours}h ago")
+        }
+    }
+}
 
 pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -17,7 +82,29 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let backend = Arc::clone(&state.backend);
     let piv_st = state.piv_status.clone();
     let card_opt = state.piv_card.clone();
-    let busy = state.is_busy("piv_unlock") || state.is_busy("piv_detect");
+    let busy_unlock = state.is_busy("piv_unlock");
+    let busy_detect = state.is_busy("piv_detect");
+    let busy = busy_unlock || busy_detect;
+
+    let now_ms = kuku_remote::now_epoch_ms();
+    let card_missing = card_opt.as_ref().is_none_or(|c| !c.present);
+    if !busy_detect
+        && (state.last_piv_poll_ms == 0
+            || (card_missing && now_ms.saturating_sub(state.last_piv_poll_ms) >= 2_000))
+    {
+        trigger_piv_detect(state, now_ms);
+    }
+    if card_missing {
+        ui.request_repaint_after(Duration::from_secs(2));
+    }
+
+    let low_retries_remaining = card_opt
+        .as_ref()
+        .and_then(|c| c.pin_retries_remaining)
+        .filter(|&n| n <= 2);
+    if low_retries_remaining.is_none() {
+        state.piv_force_retry = false;
+    }
 
     ui.column()
         .fill()
@@ -55,7 +142,7 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .children(|ui| {
                             if let Some(ref card) = card_opt {
                                 if card.present {
-                                    ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                    ui.column().w_fill().min_w(0).gap(3).children(|ui| {
                                         ui.text(format!(
                                             "{}: {}",
                                             lang.pick("已连接安全密钥", "Security Key"),
@@ -73,6 +160,15 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                                 .unwrap_or_else(|| "?".into())
                                         );
                                         ui.text(slot_info).text_sm().muted().mono().truncate();
+                                        if card.corporate_slot_conflict {
+                                            ui.row().gap(6).items_center().children(|ui| {
+                                                ui.badge(lang.pick(
+                                                    "企业卡槽位占用 · 已自动回退 82/83",
+                                                    "Corp 9A/9D Conflict · 82/83 Fallback",
+                                                ))
+                                                .warning();
+                                            });
+                                        }
                                     });
                                 } else {
                                     ui.text(
@@ -86,47 +182,84 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 }
                             } else {
                                 ui.text(lang.pick(
-                                    "点击右侧按钮检测硬件安全密钥...",
-                                    "Click Detect to scan PC/SC readers...",
+                                    "正在自动检测硬件安全密钥...",
+                                    "Scanning PC/SC readers...",
                                 ))
                                 .text_sm()
                                 .muted();
                             }
                             ui.spacer();
                             if ui
-                                .button(lang.pick("检测读卡器", "Detect"))
+                                .button(if busy_detect {
+                                    lang.pick("检测中...", "Detecting...")
+                                } else {
+                                    lang.pick("检测读卡器", "Detect")
+                                })
                                 .outline()
                                 .small()
                                 .disabled(busy)
                                 .clicked()
                             {
-                                state.set_busy("piv_detect", true);
-                                state.spawn_backend(async move {
-                                    LiteMsg::PivCard(piv_auth::detect_piv_card())
-                                });
+                                trigger_piv_detect(state, now_ms);
                             }
                         });
 
-                    ui.text(lang.pick("PIV PIN 码（仅在安全芯片内验证，绝不落盘）", "PIV PIN (verified on hardware token only)"))
-                        .text_sm()
-                        .font_medium();
-                    ui.text_input(&mut state.piv_pin_input)
+                    if let Some(retries) = low_retries_remaining {
+                        ui.row()
+                            .w_fill()
+                            .p(10)
+                            .bg_muted()
+                            .rounded_md()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Warning)
+                                    .size(16)
+                                    .text_color(theme.danger);
+                                ui.text(if lang == Lang::Zh {
+                                    format!(
+                                        "警告：当前硬件密钥 PIN 仅剩 {retries} 次尝试机会，连续输错将锁定芯片！确认无误后请勾选下方强制重试。"
+                                    )
+                                } else {
+                                    format!(
+                                        "Danger: Only {retries} PIN attempt(s) left before token lockout. Confirm Force Retry below to proceed."
+                                    )
+                                })
+                                .text_sm()
+                                .text_color(theme.danger);
+                            });
+                    }
+
+                    ui.text(lang.pick(
+                        "PIV PIN 码（仅在安全芯片内验证，绝不落盘，按 Enter 立即解锁）",
+                        "PIV PIN (verified on hardware token only — press Enter to unlock)",
+                    ))
+                    .text_sm()
+                    .font_medium();
+                    let pin_submitted = ui
+                        .text_input(&mut state.piv_pin_input)
                         .password()
                         .revealable()
                         .placeholder(lang.pick("输入 6–8 位安全密钥 PIN", "Enter 6–8 digit PIV PIN"))
-                        .w_fill();
+                        .w_fill()
+                        .submitted();
 
-                    ui.switch(
-                        &mut state.piv_force_retry,
-                        lang.pick(
-                            "强制重试（当剩余重试次数 <= 2 时由本人确认继续）",
-                            "Force retry when remaining attempts <= 2",
-                        ),
-                    );
+                    if low_retries_remaining.is_some() {
+                        ui.switch(
+                            &mut state.piv_force_retry,
+                            lang.pick(
+                                "强制重试（确认 PIN 正确，避免误锁卡保护拦截）",
+                                "Force retry (confirm PIN to bypass low-retry guard)",
+                            ),
+                        );
+                    }
+
+                    let mut should_unlock =
+                        pin_submitted && !busy && !state.piv_pin_input.trim().is_empty();
 
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         if ui
-                            .button(if busy {
+                            .button(if busy_unlock {
                                 lang.pick("正在鉴权与解封...", "Unlocking...")
                             } else {
                                 lang.pick("安全密钥解锁并登录", "Unlock with PIV Key")
@@ -136,27 +269,7 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .disabled(busy || state.piv_pin_input.trim().is_empty())
                             .clicked()
                         {
-                            let pin = state.piv_pin_input.clone();
-                            state.piv_pin_input.clear();
-                            let force_retry = state.piv_force_retry;
-                            let pass = (!state.piv_sync_passphrase.trim().is_empty())
-                                .then(|| state.piv_sync_passphrase.clone());
-                            let b = Arc::clone(&backend);
-                            state.set_busy("piv_unlock", true);
-                            state.spawn_backend(async move {
-                                let res = piv_auth::unlock_with_piv(
-                                    &b,
-                                    Arc::clone(&b) as Arc<dyn piv_auth::PivStateHost>,
-                                    PivUnlockRequest {
-                                        pin,
-                                        force_retry,
-                                        passphrase_opt: pass,
-                                        cloud_url_override: None,
-                                    },
-                                )
-                                .await;
-                                LiteMsg::PivUnlocked(res)
-                            });
+                            should_unlock = true;
                         }
 
                         if ui
@@ -164,13 +277,30 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .outline()
                             .clicked()
                         {
-                            state.lang = if lang == crate::state::Lang::Zh {
-                                crate::state::Lang::En
+                            state.lang = if lang == Lang::Zh {
+                                Lang::En
                             } else {
-                                crate::state::Lang::Zh
+                                Lang::Zh
                             };
                         }
+
+                        ui.spacer();
+                        if ui
+                            .button(lang.pick("退出程序", "Exit"))
+                            .icon(IconName::Power)
+                            .outline()
+                            .clicked()
+                        {
+                            let _ = state.tx.send(LiteMsg::RequestExit(0));
+                            if let Some(ref w) = state.waker {
+                                w.wake();
+                            }
+                        }
                     });
+
+                    if should_unlock {
+                        trigger_piv_unlock(state, &backend);
+                    }
                 });
             });
         });
@@ -204,22 +334,64 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 }
             });
 
+            let sync_policy_label = match piv_st.sync_policy {
+                SyncPolicy::PivOrPassphrase => {
+                    lang.pick("piv_or_passphrase（双平面协同）", "piv_or_passphrase (Two-Plane)")
+                }
+                SyncPolicy::HardwareOnly => {
+                    lang.pick("hardware_only（仅限硬件密钥）", "hardware_only (Hardware-Only)")
+                }
+            };
+            let last_sync_label = format_last_sync_summary(lang, piv_st.last_sync_at_ms);
+
             if let Some(ref kid) = piv_st.unlocked_key_id {
                 ui.text(format!(
-                    "{}: {} ({}/{}) · {}: {}",
+                    "{}: {} ({}/{}) · {}: {} · {}: {}",
                     lang.pick("当前硬件密钥", "Active PIV Key"),
                     kid,
                     piv_st.auth_slot.as_deref().unwrap_or("9A"),
                     piv_st.km_slot.as_deref().unwrap_or("9D"),
                     lang.pick("同步策略", "Sync Policy"),
-                    match piv_st.sync_policy {
-                        SyncPolicy::PivOrPassphrase => "piv_or_passphrase",
-                        SyncPolicy::HardwareOnly => "hardware_only",
-                    }
+                    sync_policy_label,
+                    lang.pick("上次同步", "Last Sync"),
+                    last_sync_label,
                 ))
                 .text_sm()
                 .mono()
                 .muted();
+            } else {
+                ui.text(format!(
+                    "{}: {} · {}: {}",
+                    lang.pick("同步策略", "Sync Policy"),
+                    sync_policy_label,
+                    lang.pick("上次同步", "Last Sync"),
+                    last_sync_label,
+                ))
+                .text_sm()
+                .muted();
+            }
+
+            if piv_st.pending_dek_rotation {
+                ui.row()
+                    .w_fill()
+                    .p(10)
+                    .bg_muted()
+                    .rounded_md()
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Warning)
+                            .size(16)
+                            .text_color(theme.warning);
+                        ui.badge(lang.pick("待轮换同步密钥", "Pending DEK Rotation"))
+                            .warning();
+                        ui.text(lang.pick(
+                            "检测到曾吊销过同步设备/钥匙，点击「双向加密同步」将自动轮换云端数据加密密钥 (DEK)。",
+                            "A revoked key/device requires rotating the E2EE sync DEK on next sync.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
             }
 
             if let Some(ref err) = piv_st.last_sync_error {
@@ -267,13 +439,16 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .small()
                         .clicked()
                 {
+                    if let Some(prev) = state.active_remote.take() {
+                        prev.shutdown();
+                    }
                     piv_auth::lock_and_zeroize(
                         &backend,
                         lang.pick("用户手动锁定便携工作台", "Locked manually by user"),
                     );
                     state.piv_status = backend.piv.status();
                     state.account = kuku_remote_backend::ops::get_account_session(&backend);
-                    state.bookmarks.clear();
+                    state.zeroize_sensitive_ram();
                 }
             });
 
@@ -295,7 +470,7 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .w(180);
                 });
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text_input(&mut state.piv_pin_input)
+                    ui.text_input(&mut state.piv_provision_pin_input)
                         .password()
                         .revealable()
                         .placeholder(lang.pick("硬件 PIV PIN（严禁 123456）", "PIV PIN (non-default)"))
@@ -311,7 +486,7 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .disabled(
                             busy_prov
                                 || state.piv_provision_dir.trim().is_empty()
-                                || state.piv_pin_input.trim().is_empty(),
+                                || state.piv_provision_pin_input.trim().is_empty(),
                         )
                         .clicked()
                     {
@@ -319,7 +494,7 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         let req = PivProvisionRequest {
                             target_dir: state.piv_provision_dir.clone(),
                             label: state.piv_provision_label.clone(),
-                            pin: state.piv_pin_input.clone(),
+                            pin: state.piv_provision_pin_input.clone(),
                             sync_passphrase: (!state.piv_sync_passphrase.trim().is_empty())
                                 .then(|| state.piv_sync_passphrase.clone()),
                             recovery_passphrase: (!state.piv_sync_passphrase.trim().is_empty())
@@ -328,7 +503,7 @@ pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             touch_policy: "cached_15s".into(),
                             removal_policy: "lock_and_disconnect".into(),
                         };
-                        state.piv_pin_input.clear();
+                        kuku_remote::zeroize_string(&mut state.piv_provision_pin_input);
                         state.set_busy("piv_provision", true);
                         state.spawn_backend(async move {
                             LiteMsg::PivProvisioned(piv_auth::provision_portable_usb(&b, req).await)

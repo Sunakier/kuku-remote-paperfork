@@ -106,6 +106,8 @@ interface StoredBookmarkRecord {
   host_name: string;
   addr: string;
   encrypted_pin?: string | null;
+  peer_code?: string | null;
+  updated_at_ms?: number;
 }
 
 function safeGetStorage(kind: "local" | "session"): Storage | null {
@@ -633,6 +635,8 @@ export async function loadWebBookmarks(): Promise<SavedHostBookmark[]> {
       host_name: r.host_name,
       addr: r.addr,
       security_pin: pin,
+      ...(r.peer_code ? { peer_code: r.peer_code } : {}),
+      ...(typeof r.updated_at_ms === "number" ? { updated_at_ms: r.updated_at_ms } : {}),
     });
   }
   return out;
@@ -645,23 +649,27 @@ export async function upsertWebBookmark(bookmark: SavedHostBookmark): Promise<vo
   const encryptedPin = bookmark.security_pin
     ? await sealBookmarkPin(bookmark.security_pin)
     : null;
+  const cleanPeerCode = bookmark.peer_code?.trim() || null;
   const idx = records.findIndex(
     (r) =>
       (bookmark.host_id && r.host_id === bookmark.host_id) ||
-      (bookmark.addr && r.addr === bookmark.addr)
+      (bookmark.addr && r.addr === bookmark.addr) ||
+      (cleanPeerCode && r.peer_code === cleanPeerCode)
   );
+  const existing = idx >= 0 ? records[idx] : undefined;
+  const nextPeerCode = cleanPeerCode ?? existing?.peer_code ?? null;
   const nextRec: StoredBookmarkRecord = {
-    host_id: bookmark.host_id,
-    host_name: bookmark.host_name,
-    addr: bookmark.addr,
-    encrypted_pin:
-      encryptedPin ?? (idx >= 0 ? records[idx].encrypted_pin ?? null : null),
+    host_id: bookmark.host_id || existing?.host_id || "",
+    host_name: bookmark.host_name || existing?.host_name || bookmark.addr,
+    addr: bookmark.addr || existing?.addr || "",
+    encrypted_pin: encryptedPin ?? existing?.encrypted_pin ?? null,
+    ...(nextPeerCode ? { peer_code: nextPeerCode } : {}),
+    updated_at_ms: bookmark.updated_at_ms ?? Date.now(),
   };
   if (idx >= 0) {
-    records[idx] = nextRec;
-  } else {
-    records.unshift(nextRec);
+    records.splice(idx, 1);
   }
+  records.unshift(nextRec);
   writeJson(ls, KEY_BOOKMARKS, records.slice(0, 64));
 }
 
@@ -690,7 +698,13 @@ export interface ExportedWebSettingsBundle {
   ui_prefs: WebUiPreferences;
   transport_mode?: WebTransportMode;
   self_hosted_relays: SelfHostedRelayNode[];
-  bookmarks: Array<{ host_id: string; host_name: string; addr: string }>;
+  bookmarks: Array<{
+    host_id: string;
+    host_name: string;
+    addr: string;
+    peer_code?: string | null;
+    updated_at_ms?: number;
+  }>;
   pinned_hosts: Record<string, string>;
   stage_prefs: unknown;
   screen_wall: unknown;
@@ -714,6 +728,8 @@ export function exportWebLocalSettingsJson(): string {
       host_id: r.host_id,
       host_name: r.host_name,
       addr: r.addr,
+      ...(r.peer_code ? { peer_code: r.peer_code } : {}),
+      ...(typeof r.updated_at_ms === "number" ? { updated_at_ms: r.updated_at_ms } : {}),
     })),
     pinned_hosts: loadPinnedHostPubkeys(),
     stage_prefs: readJson<unknown>(ls, "kuku-remote-stage-shortcut-prefs-v1"),
@@ -750,6 +766,10 @@ export function importWebLocalSettingsJson(rawJson: string): void {
           host_name: String(b.host_name ?? b.addr),
           addr: b.addr,
           encrypted_pin: null,
+          ...(typeof b.peer_code === "string" && b.peer_code.trim()
+            ? { peer_code: b.peer_code.trim() }
+            : {}),
+          ...(typeof b.updated_at_ms === "number" ? { updated_at_ms: b.updated_at_ms } : {}),
         });
       }
     }

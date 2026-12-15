@@ -542,6 +542,7 @@ export function demoConnectedHost(d: DemoDevice): ConnectedHostView {
     host_app_version: DEMO_APP_VERSION,
     supports_remote_ota: true,
     is_lan: d.isLan,
+    effective_encryption_mode: d.transport === "direct_p2p" ? "weak" : "full",
   };
 }
 

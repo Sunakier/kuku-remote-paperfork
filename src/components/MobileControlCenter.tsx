@@ -11,6 +11,7 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
+import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -25,6 +26,7 @@ import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionShortLabel,
   formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
@@ -137,7 +139,7 @@ interface MobileControlCenterProps {
   restoreSoundOnExit: boolean;
   onToggleRestoreSoundOnExit: () => void;
   blackoutEnabled: boolean;
-  onToggleBlackout: () => void;
+  onToggleBlackout?: () => void;
   lockHostOnExit: boolean;
   onToggleLockHostOnExit: () => void;
   autoUnlockEnabled: boolean;
@@ -655,7 +657,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   if (!open) return null;
 
   const trafficMb = sessionTrafficBytes / (1024 * 1024);
-  const privacyProtected = blackoutEnabled || hostMuted || lockHostOnExit;
+  const supportsBlackout =
+    supportsCaptureExcludedPrivacyBlackout(activeTarget, activeHost) &&
+    Boolean(onToggleBlackout);
+  const privacyProtected = (supportsBlackout && blackoutEnabled) || hostMuted || lockHostOnExit;
   const isDirectTransport =
     udpFastActive || activeHost.transport_kind === "direct_p2p";
   const defaultCustomMbps = isDirectTransport
@@ -2189,15 +2194,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuSecurity"))}
 
             <div className="kr-kuku-card-group">
-              <div className="kr-kuku-row-item">
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secBlackoutTitle")}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2 }}>
-                    {t("kuku.secBlackoutDesc")}
+              {supportsBlackout && onToggleBlackout && (
+                <div className="kr-kuku-row-item">
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secBlackoutTitle")}</div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2 }}>
+                      {t("kuku.secBlackoutDesc")}
+                    </div>
                   </div>
+                  <ToggleSwitch label={t("kuku.secBlackoutTitle")} checked={blackoutEnabled} onChange={onToggleBlackout} />
                 </div>
-                <ToggleSwitch label={t("kuku.secBlackoutTitle")} checked={blackoutEnabled} onChange={onToggleBlackout} />
-              </div>
+              )}
 
               <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -2928,6 +2935,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     : udpFastActive
                     ? t("kuku.netRelayUdp")
                     : t("kuku.netOfficialRelay")}
+                  {(() => {
+                    const encShort = formatHostEncryptionShortLabel(t, activeHost);
+                    return encShort ? ` · ${encShort}` : "";
+                  })()}
                 </strong>
               </div>
               {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (

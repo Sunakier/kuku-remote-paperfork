@@ -69,7 +69,9 @@ pub fn resolve_or_create_mcp_token(data_dir: &Path) -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let _ = kuku_remote::vault::atomic_write_string(&token_path, &token);
+    if !kuku_remote::portable::is_portable_mode() && !kuku_remote::portable::is_read_only_portable() {
+        let _ = kuku_remote::vault::atomic_write_string(&token_path, &token);
+    }
     token
 }
 
@@ -271,6 +273,8 @@ impl McpBackendHost for TauriMcpBackendHost {
                 }
             }
             if !merged.is_empty()
+                && !kuku_remote::portable::is_portable_mode()
+                && !kuku_remote::portable::is_read_only_portable()
                 && let Ok(raw) = serde_json::to_string_pretty(&merged)
             {
                 let _ = kuku_remote::vault::atomic_write_string(&cache_path, &raw);
@@ -610,7 +614,10 @@ impl McpBackendHost for TauriMcpBackendHost {
                         let cloud_cli = CloudClient::new(&url);
                         let mut matched_node = None;
                         if let Ok(nodes) = cloud_cli.list_nodes(&tok).await {
-                            if let Ok(raw) = serde_json::to_string_pretty(&nodes) {
+                            if !kuku_remote::portable::is_portable_mode()
+                                && !kuku_remote::portable::is_read_only_portable()
+                                && let Ok(raw) = serde_json::to_string_pretty(&nodes)
+                            {
                                 let _ = kuku_remote::vault::atomic_write_string(
                                     &st.data_dir.join("mesh_peers_cache.json"),
                                     &raw,
@@ -834,8 +841,10 @@ pub fn spawn_mcp_http_server(engine: Arc<McpAdapterEngine>, data_dir: &Path, pre
     if bound_port == 0 {
         return 0;
     }
-    let port_file = data_dir.join(".mcp_port");
-    let _ = kuku_remote::vault::atomic_write_string(&port_file, &bound_port.to_string());
+    if !kuku_remote::portable::is_portable_mode() && !kuku_remote::portable::is_read_only_portable() {
+        let port_file = data_dir.join(".mcp_port");
+        let _ = kuku_remote::vault::atomic_write_string(&port_file, &bound_port.to_string());
+    }
 
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
@@ -1735,11 +1744,13 @@ pub fn set_mcp_gateway_enabled(
 ) -> RemoteMcpGatewayStatus {
     MCP_GATEWAY_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
     MCP_GATEWAY_POLICY_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
-    kuku_remote::vault::with_migrate_lock(&state.data_dir, || {
-        let mut pol = kuku_remote::vault::load_mcp_local_policy(&state.data_dir);
-        pol.gateway_enabled = enabled;
-        let _ = kuku_remote::vault::save_mcp_local_policy(&state.data_dir, &pol);
-    });
+    if !kuku_remote::portable::is_portable_mode() && !kuku_remote::portable::is_read_only_portable() {
+        kuku_remote::vault::with_migrate_lock(&state.data_dir, || {
+            let mut pol = kuku_remote::vault::load_mcp_local_policy(&state.data_dir);
+            pol.gateway_enabled = enabled;
+            let _ = kuku_remote::vault::save_mcp_local_policy(&state.data_dir, &pol);
+        });
+    }
     get_mcp_gateway_status(state)
 }
 

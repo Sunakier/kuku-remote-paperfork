@@ -244,12 +244,12 @@ class KukuAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
-    fun setBlackoutOverlayEnabled(enabled: Boolean) {
-        if (enabled && activeSessionCount() == 0) {
-            activeRemoteSessions.set(1)
-        }
-        setBlackoutState(enabled)
+    fun setBlackoutOverlayEnabled(enabled: Boolean): Boolean {
+        // Android MediaProjection captures the composited display including Accessibility overlays,
+        // so attaching an opaque blackout View blanks out the remote video stream too.
+        setBlackoutState(false)
         refreshOverlaysOnMain()
+        return !enabled
     }
 
     private fun refreshOverlaysOnMain() {
@@ -748,8 +748,12 @@ class KukuAccessibilityService : AccessibilityService() {
         }
 
         fun setBlackoutState(enabled: Boolean) {
-            val active = enabled && activeRemoteSessions.get() > 0
-            blackoutEnabled.set(active)
+            if (enabled) {
+                blackoutEnabled.set(false)
+                instance?.refreshOverlaysOnMain()
+                return
+            }
+            blackoutEnabled.set(false)
             instance?.refreshOverlaysOnMain()
         }
 

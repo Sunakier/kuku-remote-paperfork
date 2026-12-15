@@ -11,7 +11,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Plus, Search, ShieldAlert } from "lucide-react";
+import { Plus, Search, ShieldAlert, Trash2 } from "lucide-react";
+import {
+  dedupeBookmarks,
+  extractBookmarkPeerCode,
+  formatBookmarkAddressLabel,
+} from "../types/remote";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -49,6 +54,7 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
+import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
@@ -246,6 +252,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     cloudNodes,
     cloudNodesLoading = false,
     discovered,
+    bookmarks,
     thumbnails,
     agentHostStatus,
     desktopPermissions = null,
@@ -636,6 +643,49 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   }, [discovered, hosts, selfDeviceId]);
 
+  const unconnectedBookmarks = useMemo(() => {
+    const connIds = new Set(hosts.filter((h) => h.connected).map((h) => h.host_id));
+    const cloudIds = new Set(cloudNodes.map((n) => n.device_id));
+    return dedupeBookmarks(bookmarks)
+      .filter(
+        (bm) =>
+          (!selfDeviceId || bm.host_id !== selfDeviceId) &&
+          !connIds.has(bm.host_id) &&
+          !cloudIds.has(bm.host_id)
+      )
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  }, [bookmarks, hosts, cloudNodes, selfDeviceId]);
+
+  const filteredBookmarks = useMemo(
+    () =>
+      unconnectedBookmarks.filter((bm) => {
+        if (!q) return true;
+        const remark = deviceMetaMap[bm.host_id]?.remark ?? "";
+        const formatted = formatBookmarkAddressLabel(bm);
+        return (
+          remark.toLowerCase().includes(q) ||
+          bm.host_name.toLowerCase().includes(q) ||
+          bm.addr.toLowerCase().includes(q) ||
+          (bm.peer_code ?? "").toLowerCase().includes(q) ||
+          formatted.toLowerCase().includes(q)
+        );
+      }),
+    [unconnectedBookmarks, q, deviceMetaMap]
+  );
+
+  const connectSavedBookmark = useCallback(
+    (bm: SavedHostBookmark) => {
+      const displayName = deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
+      const peerCode = extractBookmarkPeerCode(bm);
+      if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
+        onConnectAssistInput(peerCode, bm.security_pin ?? "");
+        return;
+      }
+      props.onConnectAddr(displayName, bm.addr, false, bm.security_pin);
+    },
+    [deviceMetaMap, onConnectAssistInput, props]
+  );
+
   const handlePrimaryEnter = (
     item: SidebarItem,
     viewOnly = false,
@@ -737,7 +787,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         }}
       />
       <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
-        {!(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0) && <>
+        {!(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -745,7 +795,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onChange={e => setSearchQuery(e.target.value)} aria-label={t("proHome.sidebarSearch")}
               placeholder={t("proHome.sidebarSearch")} />
           </div>
-          {q && !filteredItems.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
+          {q && !filteredItems.length && !filteredBookmarks.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
           <div className="kr-pro-sidebar-list">
             {/* Group 1: My Devices */}
             <div className="kr-pro-sec">
@@ -1018,6 +1068,50 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
             )}
 
+            {/* Group 3: Recent / Saved Bookmarks (Peer ID & direct saved hosts not in cloudNodes) */}
+            {filteredBookmarks.length > 0 && (
+              <div className="kr-pro-sec">
+                <div className="kr-pro-sec-header">
+                  <Button variant="ghost"
+                    type="button"
+                    className="kr-pro-sec-toggle"
+                    onClick={() =>
+                      setCollapsedSec((p) => ({ ...p, saved: !p.saved }))
+                    }
+                  >
+                    <span>{collapsedSec.saved ? "▸" : "▾"}</span>
+                    <span>
+                      {t("hosts.recentSavedTitle")} ({filteredBookmarks.length})
+                    </span>
+                  </Button>
+                </div>
+
+                {!collapsedSec.saved &&
+                  filteredBookmarks.map((bm) => {
+                    const displayBmName =
+                      deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
+                    const addrLabel = formatBookmarkAddressLabel(bm);
+                    return (
+                      <Button variant="ghost"
+                        key={`bm:${bm.host_id}:${bm.addr}`}
+                        type="button"
+                        className="kr-pro-dev-cell"
+                        disabled={connecting}
+                        onClick={() => connectSavedBookmark(bm)}
+                      >
+                        <DeviceBadge marker="unknown" size={32} />
+                        <div className="kr-pro-dev-cell-meta">
+                          <div className="kr-pro-dev-cell-name">{displayBmName}</div>
+                          <div className="kr-pro-dev-cell-sub">
+                            <span className="truncate">{addrLabel}</span>
+                          </div>
+                        </div>
+                      </Button>
+                    );
+                  })}
+              </div>
+            )}
+
           </div>
         </>}
       </WorkspaceRail>
@@ -1141,11 +1235,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               wakingDeviceId={wakingDeviceId}
               onWakeDevice={(item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
-                const macs = item.node.wol_macs ?? [];
-                if (macs.length === 0 && !hasActiveDevicePowerWebhook(item.node.device_id)) {
-                  setSelectedItemKey(item.key);
-                  setPaneMode("device");
-                  onShowToast(t("bento.wolMissingMacToast"));
+                const wolReady = isNodeWolConfigured(item.node);
+                const macs = wolReady ? item.node.wol_macs ?? [] : [];
+                if (!wolReady && !hasActiveDevicePowerWebhook(item.node.device_id)) {
+                  onShowToast(t("hostWol.hostNotConfiguredToast"));
                   return;
                 }
                 setWakingDeviceId(item.deviceId);
@@ -2085,9 +2178,66 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   <p className="text-center text-sm text-muted-foreground">{t("desk.loading")}</p>
                   <Skeleton className="h-10" /><Skeleton className="h-10" />
                 </div>
-              ) : <FirstConnection t={t} form={connectForm}
+              ) : (
+                <>
+                  <FirstConnection t={t} form={connectForm}
                     login={account?.signed_in ? undefined : () => onOpenAuthModal("qr")}
-                    receive={() => { setConnectionSide("receive"); setPaneMode("assist"); }} />}
+                    receive={() => { setConnectionSide("receive"); setPaneMode("assist"); }} />
+                  {unconnectedBookmarks.length > 0 && (
+                    <section className="mx-auto mt-6 w-full max-w-lg rounded-xl border bg-card/60 p-4">
+                      <div className="mb-2 flex items-center justify-between">
+                        <h3 className="text-xs font-semibold text-muted-foreground">
+                          {t("hosts.recentSavedTitle")} ({unconnectedBookmarks.length})
+                        </h3>
+                      </div>
+                      <div className="divide-y">
+                        {unconnectedBookmarks.map((bm) => {
+                          const displayBmName =
+                            deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
+                          const addrLabel = formatBookmarkAddressLabel(bm);
+                          return (
+                            <div
+                              key={`empty-bm:${bm.host_id}:${bm.addr}`}
+                              className="flex items-center gap-3 py-2.5 first:pt-1 last:pb-1"
+                            >
+                              <DeviceBadge marker="unknown" size={28} />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-sm font-medium">{displayBmName}</div>
+                                <div className="truncate text-xs text-muted-foreground">
+                                  {addrLabel}
+                                  {bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
+                                </div>
+                              </div>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={connecting}
+                                onClick={() => connectSavedBookmark(bm)}
+                              >
+                                {t("desk.connectNow")}
+                              </Button>
+                              {props.onRemoveBookmark && (
+                                <Button
+                                  type="button"
+                                  size="icon-sm"
+                                  variant="ghost"
+                                  aria-label={t("hosts.deleteAction")}
+                                  onClick={() =>
+                                    props.onRemoveBookmark?.(bm.host_id, bm.addr, displayBmName)
+                                  }
+                                >
+                                  <Trash2 className="size-3.5 text-muted-foreground" />
+                                </Button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+                </>
+              )}
             </div>
           )}
         </main>}

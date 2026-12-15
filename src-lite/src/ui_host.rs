@@ -12,8 +12,32 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let st = state.host_status.clone();
     let backend = Arc::clone(&state.backend);
     let theme = ui.theme();
+    let allow_host_mode = kuku_remote::portable::portable_allow_host_mode();
 
     ui.column().w_fill().gap(14).children(|ui| {
+        if !allow_host_mode {
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::ShieldCheck)
+                            .size(18)
+                            .text_color(theme.accent);
+                        ui.heading(lang.pick(
+                            "便携模式 · 仅主控端策略（已禁用本机被控）",
+                            "Portable Controller-Only Policy (Host Mode Disabled)",
+                        ));
+                        ui.spacer();
+                        ui.badge(lang.pick("仅主控", "Controller Only")).warning();
+                    });
+                    ui.text(lang.pick(
+                        "当前处于绿色便携安全策略（kuku-portable.toml: portable_allow_host_mode = false），本机不会监听入站被控连接或暴露宿主机桌面，仅用于安全主控远程设备。",
+                        "Portable security policy (portable_allow_host_mode = false) disables inbound hosting so this USB instance operates strictly as a controller.",
+                    ))
+                    .text_sm()
+                    .muted();
+                });
+            });
+        }
         // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI)
         if let Some(ref perm) = state.permissions {
             let needs_screen = !perm.screen_capture_granted;
@@ -172,7 +196,10 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .text_color(theme.accent);
                     ui.heading(lang.pick("本机被控状态与识别码", "Host Identity & Status"));
                     ui.spacer();
-                    if !st.supported {
+                    if !allow_host_mode {
+                        ui.badge(lang.pick("便携策略禁用被控", "Portable: Host Disabled"))
+                            .warning();
+                    } else if !st.supported {
                         ui.badge(lang.pick("不支持被控", "Unsupported")).warning();
                     } else if st.listening && !st.shield_paused {
                         ui.badge(lang.pick("被控在线 · 就绪", "Hosting Ready")).success();
@@ -342,6 +369,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .icon(IconName::Play)
                         .primary()
                         .small()
+                        .disabled(!allow_host_mode)
                         .clicked()
                     {
                         let b = Arc::clone(&backend);
@@ -420,25 +448,55 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     }
                     if ui
                         .switch(
-                            &mut state.forbid_unencrypted_direct_toggle,
+                            &mut state.require_piv_hardware_controller_toggle,
                             lang.pick(
-                                "禁止无加密连入本机（直连最低弱加密）",
-                                "Forbid unencrypted direct connections (min Light Enc)",
+                                "要求主控端通过硬件安全密钥 PIV 鉴权",
+                                "Require controller hardware PIV auth",
                             ),
                         )
                         .changed()
                     {
-                        let floor = if state.forbid_unencrypted_direct_toggle {
-                            "weak"
-                        } else {
-                            "none"
-                        };
+                        security_changed = true;
+                    }
+                    ui.text(lang.pick(
+                        "被控直连最低加密门槛（仅对连入本机的局域网/P2P 生效，中继始终完全加密）",
+                        "Host Minimum Direct Encryption Floor (Inbound LAN/P2P; Relays always Full E2EE)",
+                    ))
+                    .text_sm()
+                    .muted();
+                    let mut next_floor: Option<&'static str> = None;
+                    ui.row().gap(6).flex_wrap().children(|ui| {
+                        for (code, zh, en) in [
+                            ("none", "允许不加密（默认）", "Allow Unencrypted (Default)"),
+                            ("weak", "最低弱加密", "Min Light Enc"),
+                            ("full", "强制完全加密", "Require Full E2EE"),
+                        ] {
+                            let active = state.host_min_direct_encryption_mode == code;
+                            let btn = if active {
+                                ui.button(lang.pick(zh, en)).primary().small()
+                            } else {
+                                ui.button(lang.pick(zh, en)).outline().small()
+                            };
+                            if btn.clicked() && !active {
+                                next_floor = Some(code);
+                            }
+                        }
+                    });
+                    if let Some(chosen) = next_floor {
+                        state.host_min_direct_encryption_mode = chosen.to_owned();
                         ops::sync_ui_preferences_patch(
                             kuku_remote_backend::UiPreferencesPatch {
-                                host_min_direct_encryption_mode: Some(floor),
+                                host_min_direct_encryption_mode: Some(chosen),
                                 ..Default::default()
                             },
                             &backend,
+                        );
+                        state.toast(
+                            lang.pick(
+                                "被控直连最低加密门槛已保存",
+                                "Host minimum direct encryption saved",
+                            ),
+                            false,
                         );
                     }
                 });
@@ -448,11 +506,20 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     let man = Some(state.manual_approval_toggle);
                     let same_acc = Some(state.same_account_verify_toggle);
                     let lan = Some(state.lan_only_toggle);
+                    let req_piv = Some(state.require_piv_hardware_controller_toggle);
                     let b = Arc::clone(&backend);
                     state.spawn_backend(async move {
                         LiteMsg::HostStatus(
-                            ops::set_agent_security_options(dyn_tok, man, same_acc, lan, None, &b)
-                                .await,
+                            ops::set_agent_security_options(
+                                dyn_tok,
+                                man,
+                                same_acc,
+                                lan,
+                                None,
+                                req_piv,
+                                &b,
+                            )
+                            .await,
                         )
                     });
                 }
@@ -582,6 +649,344 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .await,
                         )
                     });
+                }
+            });
+        });
+
+        // Card 3.5: Controlled-Host Wake-on-LAN (WoL) Configuration & Verification Gate
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Power)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick(
+                        "远程开机 (Wake-on-LAN) 被控端配置",
+                        "Controlled-Host Wake-on-LAN (WoL)",
+                    ));
+                    if st.wol_enabled {
+                        ui.badge(lang.pick("已验证并开启", "Verified & Enabled"))
+                            .success();
+                    } else {
+                        ui.badge(lang.pick("未开启 · 按钮隐藏", "Off · Hidden"));
+                    }
+                    ui.spacer();
+                    if ui
+                        .button(lang.pick("重新检测", "Re-check"))
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        let b = Arc::clone(&backend);
+                        let sel = Some(state.wol_selected_macs.clone());
+                        state.spawn_backend(async move {
+                            LiteMsg::WolReadiness(ops::inspect_local_wol_readiness(sel, &b).await)
+                        });
+                    }
+                });
+
+                ui.text(lang.pick(
+                    "默认对所有设备隐藏 WoL 按钮。需在本机完成网卡选择、系统检测、可用性自检与 BIOS/供电确认后才可开启。",
+                    "WoL buttons stay hidden by default until this host passes NIC selection, OS checks, availability verification, and BIOS/power confirmation.",
+                ))
+                .text_sm()
+                .muted();
+
+                let readiness_opt = state.wol_readiness.clone();
+                if let Some(ref rep) = readiness_opt {
+                    if rep.adapters.is_empty() {
+                        ui.text(lang.pick(
+                            "未检测到可用的物理有线/无线网卡。",
+                            "No physical network adapter detected.",
+                        ))
+                        .text_sm()
+                        .text_color(theme.danger);
+                    } else {
+                        let mut toggled_mac: Option<String> = None;
+                        for ad in &rep.adapters {
+                            let mut checked = state.wol_selected_macs.contains(&ad.mac);
+                            let kind_tag = if ad.is_wireless { "Wi-Fi" } else { "Wired" };
+                            let label = format!(
+                                "{} [{}] — {} ({})",
+                                ad.display_name, kind_tag, ad.mac, ad.os_detail
+                            );
+                            if ui.switch(&mut checked, label).changed() {
+                                toggled_mac = Some(ad.mac.clone());
+                            }
+                        }
+                        if let Some(mac) = toggled_mac {
+                            if state.wol_selected_macs.contains(&mac) {
+                                state.wol_selected_macs.retain(|m| m != &mac);
+                            } else {
+                                state.wol_selected_macs.push(mac);
+                            }
+                            state.wol_verify_result = None;
+                            let b = Arc::clone(&backend);
+                            let sel = state.wol_selected_macs.clone();
+                            let disable_if_on = st.wol_enabled;
+                            let bios_ok = state.wol_bios_confirmed;
+                            state.spawn_backend(async move {
+                                if disable_if_on {
+                                    let _ = ops::set_agent_wol_config(
+                                        false,
+                                        sel.clone(),
+                                        Vec::new(),
+                                        bios_ok,
+                                        &b,
+                                    )
+                                    .await;
+                                }
+                                LiteMsg::WolReadiness(
+                                    ops::inspect_local_wol_readiness(Some(sel), &b).await,
+                                )
+                            });
+                        }
+                    }
+
+                    for chk in &rep.checks {
+                        let badge_label = match chk.status.as_str() {
+                            "pass" => lang.pick("通过", "Pass"),
+                            "warn" => lang.pick("提示", "Warn"),
+                            _ => lang.pick("未通过", "Fail"),
+                        };
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            let bdg = ui.badge(badge_label);
+                            match chk.status.as_str() {
+                                "pass" => {
+                                    bdg.success();
+                                }
+                                "warn" => {
+                                    bdg.warning();
+                                }
+                                _ => {
+                                    bdg.danger();
+                                }
+                            }
+                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                let title_txt = match (chk.key.as_str(), chk.status.as_str()) {
+                                    ("platform_support", _) => lang.pick(
+                                        "当前系统不支持作为远程开机被控端",
+                                        chk.title.as_str(),
+                                    ),
+                                    ("nic_available", "pass") => {
+                                        lang.pick("已选择有效物理网卡", chk.title.as_str())
+                                    }
+                                    ("nic_available", _) => {
+                                        lang.pick("未选择可用的物理网卡", chk.title.as_str())
+                                    }
+                                    ("nic_link_up", "pass") => {
+                                        lang.pick("所选网卡物理链路已连接", chk.title.as_str())
+                                    }
+                                    ("nic_link_up", "warn") => lang.pick(
+                                        "部分所选网卡当前未连接网线或已断开",
+                                        chk.title.as_str(),
+                                    ),
+                                    ("nic_link_up", _) => {
+                                        lang.pick("所选网卡当前均未连接网络", chk.title.as_str())
+                                    }
+                                    ("wired_nic", "pass") => {
+                                        lang.pick("已选择有线以太网卡", chk.title.as_str())
+                                    }
+                                    ("wired_nic", _) => lang.pick(
+                                        "当前包含无线网卡（Wi-Fi 唤醒依赖硬件/BIOS 支持）",
+                                        chk.title.as_str(),
+                                    ),
+                                    ("os_wol_setting", "pass") => {
+                                        lang.pick("系统与网卡 WoL 唤醒已开启", chk.title.as_str())
+                                    }
+                                    ("os_wol_setting", "warn") => {
+                                        lang.pick("部分系统网卡 WoL 状态待人工确认", chk.title.as_str())
+                                    }
+                                    ("os_wol_setting", _) => {
+                                        lang.pick("系统或网卡 WoL 唤醒未就绪", chk.title.as_str())
+                                    }
+                                    ("fast_startup", "pass") => lang.pick(
+                                        "Windows 快速启动已关闭（兼容冷关机唤醒）",
+                                        chk.title.as_str(),
+                                    ),
+                                    ("fast_startup", "warn") => lang.pick(
+                                        "未能读取 Windows 快速启动注册表状态",
+                                        chk.title.as_str(),
+                                    ),
+                                    ("fast_startup", _) => lang.pick(
+                                        "Windows 快速启动处于开启状态（可能阻止冷关机唤醒）",
+                                        chk.title.as_str(),
+                                    ),
+                                    _ => chk.title.as_str(),
+                                };
+                                ui.text(title_txt).text_sm().font_semibold();
+                                ui.text(&chk.detail).text_sm().muted();
+                                if let Some(ref hint) = chk.fix_hint {
+                                    let hint_txt = match chk.key.as_str() {
+                                        "nic_available" => lang.pick(
+                                            "请先接入物理有线或无线网卡并在上方勾选至少一张网卡。",
+                                            hint.as_str(),
+                                        ),
+                                        "nic_link_up" => lang.pick(
+                                            "请插入网线或保持至少一张所选有线网卡处于连接状态。",
+                                            hint.as_str(),
+                                        ),
+                                        "wired_nic" => lang.pick(
+                                            "建议优先选择有线 RJ45 以太网卡，稳定支持休眠/关机唤醒。",
+                                            hint.as_str(),
+                                        ),
+                                        "os_wol_setting" => lang.pick(
+                                            "可点击“一键配置系统 WoL”或按下方命令在系统/终端中开启 Wake-on-LAN。",
+                                            hint.as_str(),
+                                        ),
+                                        "fast_startup" => lang.pick(
+                                            "点击“一键配置系统 WoL”或前往 控制面板 -> 电源选项 关闭“启用快速启动”。",
+                                            hint.as_str(),
+                                        ),
+                                        _ => hint.as_str(),
+                                    };
+                                    ui.text(hint_txt).text_sm().text_color(theme.warning);
+                                }
+                            });
+                        });
+                    }
+
+                    let bcasts_for_sel: Vec<String> = rep
+                        .adapters
+                        .iter()
+                        .filter(|a| state.wol_selected_macs.contains(&a.mac))
+                        .filter_map(|a| a.broadcast_addr.clone())
+                        .collect();
+                    let os_ready = rep.supported && rep.os_ready;
+                    let verified_ok = state
+                        .wol_verify_result
+                        .as_ref()
+                        .is_some_and(|v| v.ok && v.verified_macs == state.wol_selected_macs)
+                        || (st.wol_verified_at_ms > 0
+                            && st.wol_verified_os_ready
+                            && !state.wol_selected_macs.is_empty()
+                            && st.wol_verified_macs == state.wol_selected_macs);
+
+                    ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
+                        if rep.can_auto_configure_os
+                            && !os_ready
+                            && ui
+                                .button(if rep.platform == "macos" {
+                                    lang.pick("打开系统电源设置", "Open Energy Settings")
+                                } else {
+                                    lang.pick("一键配置系统 WoL", "Auto-Configure OS WoL")
+                                })
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            let adapter_ids: Vec<String> = rep
+                                .adapters
+                                .iter()
+                                .filter(|a| state.wol_selected_macs.contains(&a.mac))
+                                .map(|a| a.id.clone())
+                                .collect();
+                            let b = Arc::clone(&backend);
+                            let _ = &b;
+                            state.spawn_backend(async move {
+                                LiteMsg::WolOsSetup(
+                                    ops::apply_local_wol_os_setup(adapter_ids, true, &b).await,
+                                )
+                            });
+                        }
+
+                        let verify_btn = ui
+                            .button(lang.pick("执行可用性检测", "Run Availability Check"))
+                            .icon(IconName::ShieldCheck)
+                            .small()
+                            .disabled(state.wol_selected_macs.is_empty() || !os_ready);
+                        if verify_btn.clicked() {
+                            let b = Arc::clone(&backend);
+                            let macs = state.wol_selected_macs.clone();
+                            let bcasts = bcasts_for_sel.clone();
+                            state.spawn_backend(async move {
+                                LiteMsg::WolVerify(
+                                    ops::verify_local_wol_availability(macs, Some(bcasts), &b)
+                                        .await,
+                                )
+                            });
+                        }
+                    });
+
+                    if let Some(ref setup) = state.wol_setup_result
+                        && !setup.applied
+                        && !setup.manual_commands.is_empty()
+                    {
+                        ui.text(format!(
+                            "{}: {}",
+                            lang.pick("管理员命令", "Admin command"),
+                            setup.manual_commands.join(" ; ")
+                        ))
+                        .text_sm()
+                        .mono();
+                    }
+
+                    if ui
+                        .switch(
+                            &mut state.wol_bios_confirmed,
+                            lang.pick(
+                                "已确认主板 BIOS/UEFI 开启 WoL 且主机接通交流电源",
+                                "Confirmed BIOS/UEFI WoL & AC power readiness",
+                            ),
+                        )
+                        .changed()
+                        && !state.wol_bios_confirmed
+                        && st.wol_enabled
+                    {
+                        let b = Arc::clone(&backend);
+                        let macs = state.wol_selected_macs.clone();
+                        let bcasts = bcasts_for_sel.clone();
+                        state.spawn_backend(async move {
+                            LiteMsg::HostStatus(
+                                ops::set_agent_wol_config(false, macs, bcasts, false, &b).await,
+                            )
+                        });
+                    }
+
+                    let can_enable =
+                        !state.wol_selected_macs.is_empty()
+                            && os_ready
+                            && verified_ok
+                            && state.wol_bios_confirmed;
+                    let mut toggle_val = st.wol_enabled;
+                    if ui
+                        .switch(
+                            &mut toggle_val,
+                            lang.pick(
+                                "启用本机远程开机 (WoL)",
+                                "Enable Wake-on-LAN for This Host",
+                            ),
+                        )
+                        .changed()
+                    {
+                        if toggle_val && !can_enable {
+                            state.toast(
+                                lang.pick(
+                                    "请先完成网卡选择、系统检测、可用性自检与 BIOS/供电确认后再开启",
+                                    "Complete NIC selection, OS checks, availability check, and BIOS confirmation first",
+                                ),
+                                true,
+                            );
+                        } else {
+                            let b = Arc::clone(&backend);
+                            let macs = state.wol_selected_macs.clone();
+                            let bcasts = bcasts_for_sel;
+                            let bios_ok = state.wol_bios_confirmed;
+                            state.spawn_backend(async move {
+                                LiteMsg::HostStatus(
+                                    ops::set_agent_wol_config(
+                                        toggle_val,
+                                        macs,
+                                        bcasts,
+                                        bios_ok,
+                                        &b,
+                                    )
+                                    .await,
+                                )
+                            });
+                        }
+                    }
                 }
             });
         });

@@ -311,9 +311,9 @@ function formatEncryptionSuffix(
   tier: TransportTier,
   mode?: DirectCipherMode | null
 ): { short: string; tooltip: string } | null {
-  if (!mode) return null;
   // Relay sessions are unconditionally locked to Full E2EE regardless of any field value.
-  const effective: DirectCipherMode = tier === "relay" ? "full" : mode;
+  const effective: DirectCipherMode | null = tier === "relay" ? "full" : (mode ?? null);
+  if (!effective) return null;
   switch (effective) {
     case "weak":
       return {
@@ -334,6 +334,14 @@ function formatEncryptionSuffix(
             : t("stage.encFullTooltip"),
       };
   }
+}
+
+export function formatHostEncryptionShortLabel(
+  t: TranslateFn,
+  host: Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network" | "effective_encryption_mode">
+): string | null {
+  const tier = resolveHostTransportTier(host);
+  return formatEncryptionSuffix(t, tier, host.effective_encryption_mode)?.short ?? null;
 }
 
 export function resolveStageTransportBadge(

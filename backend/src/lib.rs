@@ -18,11 +18,13 @@ pub mod autostart;
 pub mod desktop_host;
 pub mod frame_ws;
 pub mod ops;
+pub mod ota_rollback;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
 pub mod port_mapping;
 pub mod qr_login;
+pub mod thread_guard;
 pub mod ui_port;
 pub mod win_service;
 pub mod win_vdd;
@@ -372,6 +374,22 @@ pub struct AgentHostStatusView {
     pub enable_local_upnp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upnp_mapped_addr: Option<String>,
+    #[serde(default)]
+    pub wol_enabled: bool,
+    #[serde(default)]
+    pub wol_selected_macs: Vec<String>,
+    #[serde(default)]
+    pub wol_broadcast_addrs: Vec<String>,
+    #[serde(default)]
+    pub wol_bios_confirmed: bool,
+    #[serde(default)]
+    pub wol_verified_at_ms: u64,
+    #[serde(default)]
+    pub wol_verified_macs: Vec<String>,
+    #[serde(default)]
+    pub wol_verified_os_ready: bool,
+    #[serde(default)]
+    pub require_piv_hardware_controller: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -609,6 +627,9 @@ pub struct RemoteAppState {
     pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
+    pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
+    pub ui_preferences: RwLock<UiPreferencesView>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
     #[allow(clippy::type_complexity)]
@@ -1241,7 +1262,12 @@ impl RemoteAppState {
         host_id: &str,
         client: &KrpRemoteClient,
     ) -> bool {
-        if load_ui_preferences(&self.data_dir).keep_connection_on_stage_exit {
+        let keep_conn = self
+            .ui_preferences
+            .read()
+            .map(|g| g.keep_connection_on_stage_exit)
+            .unwrap_or_else(|_| load_ui_preferences(&self.data_dir).keep_connection_on_stage_exit);
+        if keep_conn {
             return true;
         }
         self.should_preserve_client_for_background_services(host_id, client)
@@ -1805,26 +1831,39 @@ impl RemoteAppState {
     fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
         let piv = Arc::new(piv_auth::PivSessionController::new_for_data_dir(&data_dir));
         let piv_locked_boot = piv.is_locked();
-        if !kuku_remote::portable::is_read_only_portable() {
+        let portable_mode = kuku_remote::portable::is_portable_mode();
+        let ro_portable = kuku_remote::portable::is_read_only_portable();
+        if !ro_portable && !piv_locked_boot {
             let _ = fs::create_dir_all(&data_dir);
         }
-        kuku_remote::init_network_profile_cache(&data_dir);
-        let boot_proxy_settings = if piv_locked_boot {
+        if !portable_mode && !piv_locked_boot {
+            kuku_remote::init_network_profile_cache(&data_dir);
+        }
+        let boot_proxy_settings = if portable_mode || piv_locked_boot {
             kuku_remote::system_proxy::NetworkProxySettings::default()
         } else {
             kuku_remote::vault::load_network_proxy_settings(&data_dir)
         };
-        kuku_remote::system_proxy::set_user_proxy_override(boot_proxy_settings);
-        let _ = kuku_remote::init_global_controller_identity(&data_dir);
-        kuku_remote::init_global_pinned_hosts(&data_dir);
-        let device_id = load_or_init_device_id(&data_dir);
-        let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
-        let bookmarks = if piv_locked_boot {
+        kuku_remote::system_proxy::set_user_proxy_override(boot_proxy_settings.clone());
+        let (device_id, device_pubkey_hex) = if portable_mode || piv_locked_boot {
+            (
+                format!("kcremote-portable-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                kuku_remote::HostIdentityKeypair::generate_ephemeral().pubkey_hex(),
+            )
+        } else {
+            let _ = kuku_remote::init_global_controller_identity(&data_dir);
+            kuku_remote::init_global_pinned_hosts(&data_dir);
+            (
+                load_or_init_device_id(&data_dir),
+                load_or_init_device_pubkey_hex(&data_dir),
+            )
+        };
+        let bookmarks = if portable_mode || piv_locked_boot {
             Vec::new()
         } else {
             load_bookmarks(&data_dir)
         };
-        let mut account = if piv_locked_boot {
+        let mut account = if portable_mode || piv_locked_boot {
             AccountSessionView::default()
         } else {
             load_account(&data_dir)
@@ -1834,13 +1873,21 @@ impl RemoteAppState {
         #[cfg(feature = "role-agent")]
         let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
             device_id.clone(),
-            resolve_local_device_name(&data_dir),
+            if portable_mode || piv_locked_boot {
+                detect_local_device_name()
+            } else {
+                resolve_local_device_name(&data_dir)
+            },
             current_os_label().to_owned(),
             data_dir.join("staging"),
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
         #[cfg(feature = "role-agent")]
-        let startup_handoff_armed = agent_backend.load_and_arm_startup_handoff();
+        let startup_handoff_armed = if portable_mode || piv_locked_boot {
+            false
+        } else {
+            agent_backend.load_and_arm_startup_handoff()
+        };
         #[cfg(not(feature = "role-agent"))]
         let startup_handoff_armed = false;
 
@@ -1860,34 +1907,37 @@ impl RemoteAppState {
         };
 
         let ui_prefs_boot = load_ui_preferences(&data_dir);
-        kuku_remote::set_prefer_official_relay_only(ui_prefs_boot.prefer_official_relay_only);
-        kuku_remote::p2p_config::apply_transport_prefs(
-            Some(&ui_prefs_boot.connection_route_mode),
-            Some(&ui_prefs_boot.relay_transport_mode),
-            Some(ui_prefs_boot.relay_disable_dscp),
-        );
-        kuku_remote::p2p_config::apply_direct_encryption_prefs(
-            Some(&ui_prefs_boot.direct_encryption_mode),
-            Some(ui_prefs_boot.allow_wan_p2p_unencrypted),
-            Some(&ui_prefs_boot.host_min_direct_encryption_mode),
-        );
-        let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
-        let _has_self_hosted = standby_sh_config.is_some()
-            || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
+        apply_ui_preferences_runtime(&ui_prefs_boot);
+        let self_hosted_relays = if portable_mode || piv_locked_boot {
+            Vec::new()
+        } else {
+            kuku_remote::load_self_hosted_relays(&data_dir)
+        };
+        let standby_sh_config = if portable_mode || piv_locked_boot {
+            None
+        } else {
+            kuku_remote::load_standby_self_hosted(&data_dir)
+        };
+        let _has_self_hosted = standby_sh_config.is_some() || !self_hosted_relays.is_empty();
         #[cfg(feature = "role-agent")]
         agent_backend.set_self_hosted_enforced(_has_self_hosted);
         let standby_sh_shutdown = None;
 
         // Temporary & PivPortable device sessions MUST never survive an app close / restart in plaintext!
-        if account.trust_mode == "temporary" || account.trust_mode == "piv_portable" || piv_locked_boot {
+        if account.trust_mode == "temporary"
+            || account.trust_mode == "piv_portable"
+            || piv_locked_boot
+            || portable_mode
+        {
             kuku_remote::clear_cloud_session(&data_dir);
             account = AccountSessionView::default();
-            if !kuku_remote::portable::is_portable_mode() {
+            if !portable_mode {
                 save_account(&data_dir, &account);
             }
         }
 
         if !piv_locked_boot
+            && !portable_mode
             && let Some(persisted) = load_cloud_session(&data_dir)
         {
             let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
@@ -1919,6 +1969,16 @@ impl RemoteAppState {
                 // Local host mode is OFF by default on startup (anti-spy safety): register in
                 // controller-only mode until the user completes required OS permissions and
                 // explicitly enables local host mode in Security Center.
+                let (wol_enabled, wol_macs, wol_broadcast_addrs) = {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        agent_backend.wol_registration_tuple()
+                    }
+                    #[cfg(not(feature = "role-agent"))]
+                    {
+                        (false, Vec::new(), Vec::new())
+                    }
+                };
                 let reg = kuku_proto::MeshDeviceRegistration {
                     device_id: device_id.clone(),
                     display_name: resolve_local_device_name(&data_dir),
@@ -1929,8 +1989,9 @@ impl RemoteAppState {
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
-                    wol_macs: Vec::new(),
-                    wol_broadcast_addrs: Vec::new(),
+                    wol_enabled,
+                    wol_macs,
+                    wol_broadcast_addrs,
                     requires_pin: {
                         #[cfg(feature = "role-agent")]
                         {
@@ -2013,6 +2074,9 @@ impl RemoteAppState {
             qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
+            self_hosted_relays: RwLock::new(self_hosted_relays),
+            network_proxy: RwLock::new(boot_proxy_settings),
+            ui_preferences: RwLock::new(ui_prefs_boot),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
@@ -2191,11 +2255,33 @@ pub fn resolve_remote_data_dir() -> PathBuf {
 }
 
 pub fn load_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
+    if kuku_remote::portable::is_portable_mode() {
+        return Vec::new();
+    }
     kuku_remote::load_saved_host_bookmarks(data_dir)
 }
 
 pub fn save_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
-    kuku_remote::save_saved_host_bookmarks(data_dir, list);
+    if kuku_remote::portable::is_portable_mode() {
+        return;
+    }
+    if let Err(err) = kuku_remote::save_saved_host_bookmarks(data_dir, list) {
+        tracing::warn!(error = %err, "failed to save host bookmarks");
+    }
+}
+
+pub fn persist_bookmarks_in_state(state: &RemoteAppState) -> Result<(), String> {
+    let list = state
+        .bookmarks
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "bookmarks lock poisoned".to_owned())?;
+    if kuku_remote::portable::is_portable_mode() {
+        piv_auth::persist_portable_vault_if_writable(state)?;
+    } else {
+        kuku_remote::save_saved_host_bookmarks(&state.data_dir, &list)?;
+    }
+    Ok(())
 }
 
 pub fn load_account(data_dir: &Path) -> AccountSessionView {
@@ -2261,6 +2347,8 @@ pub struct UiPreferencesView {
     pub mobile_auto_pip_on_background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_self_hosted_relay_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_official_relay_id: Option<String>,
     #[serde(default)]
     pub relay_sync_enabled: bool,
     #[serde(default)]
@@ -2296,6 +2384,7 @@ impl Default for UiPreferencesView {
             keep_connection_on_stage_exit: true,
             mobile_auto_pip_on_background: true,
             preferred_self_hosted_relay_id: None,
+            preferred_official_relay_id: None,
             relay_sync_enabled: false,
             relay_sync_include_keys: false,
             boss_key_enabled: false,
@@ -2320,6 +2409,7 @@ pub struct UiPreferencesPatch<'a> {
     pub keep_connection_on_stage_exit: Option<bool>,
     pub mobile_auto_pip_on_background: Option<bool>,
     pub preferred_self_hosted_relay_id: Option<&'a str>,
+    pub preferred_official_relay_id: Option<&'a str>,
     pub relay_sync_enabled: Option<bool>,
     pub relay_sync_include_keys: Option<bool>,
     pub boss_key_enabled: Option<bool>,
@@ -2367,15 +2457,137 @@ fn sanitize_relay_pref_id(raw: &str) -> Option<Option<String>> {
     }
 }
 
-pub fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
-    fs::read_to_string(data_dir.join("ui_preferences.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PortablePublicUiPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<String>,
 }
 
-pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>) -> UiPreferencesView {
-    let mut prefs = load_ui_preferences(data_dir);
+pub fn persist_portable_public_ui_prefs(data_dir: &Path, prefs: &UiPreferencesView) {
+    if !kuku_remote::portable::is_portable_mode() || kuku_remote::portable::is_read_only_portable()
+    {
+        return;
+    }
+    let public = PortablePublicUiPrefs {
+        language: prefs.language.as_deref().and_then(sanitize_pref_token),
+        theme: prefs.theme.as_deref().and_then(sanitize_pref_token),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&public) {
+        let _ = kuku_remote::portable::atomic_write_bytes_with_retry(
+            &data_dir.join(kuku_remote::portable::PORTABLE_PREFS_PUBLIC_FILE),
+            &json,
+        );
+    }
+}
+
+pub fn apply_ui_preferences_runtime(prefs: &UiPreferencesView) {
+    kuku_remote::set_prefer_official_relay_only(prefs.prefer_official_relay_only);
+    kuku_remote::p2p_config::apply_transport_prefs(
+        Some(&prefs.connection_route_mode),
+        Some(&prefs.relay_transport_mode),
+        Some(prefs.relay_disable_dscp),
+    );
+    kuku_remote::p2p_config::apply_direct_encryption_prefs(
+        Some(&prefs.direct_encryption_mode),
+        Some(prefs.allow_wan_p2p_unencrypted),
+        Some(&prefs.host_min_direct_encryption_mode),
+    );
+}
+
+pub fn apply_prefs_v2_to_ui_prefs(
+    prefs: &mut UiPreferencesView,
+    prefs_v2: &kuku_proto::SyncPrefsV2Payload,
+) {
+    let f = &prefs_v2.fields;
+    if let Some(v) = f.get("language").and_then(|x| x.value.as_str()).and_then(sanitize_pref_token) {
+        prefs.language = Some(v);
+    }
+    if let Some(v) = f.get("theme").and_then(|x| x.value.as_str()).and_then(sanitize_pref_token) {
+        prefs.theme = Some(v);
+    }
+    if let Some(v) = f.get("prefer_official_relay_only").and_then(|x| x.value.as_bool()) {
+        prefs.prefer_official_relay_only = v;
+    }
+    if let Some(v) = f.get("keep_connection_on_stage_exit").and_then(|x| x.value.as_bool()) {
+        prefs.keep_connection_on_stage_exit = v;
+    }
+    if let Some(v) = f.get("mobile_auto_pip_on_background").and_then(|x| x.value.as_bool()) {
+        prefs.mobile_auto_pip_on_background = v;
+    }
+    if let Some(field) = f.get("preferred_self_hosted_relay_id") {
+        if field.value.is_null() {
+            prefs.preferred_self_hosted_relay_id = None;
+        } else if let Some(s) = field.value.as_str()
+            && let Some(parsed) = sanitize_relay_pref_id(s)
+        {
+            prefs.preferred_self_hosted_relay_id = parsed;
+        }
+    }
+    if let Some(field) = f.get("preferred_official_relay_id") {
+        if field.value.is_null() {
+            prefs.preferred_official_relay_id = None;
+        } else if let Some(s) = field.value.as_str()
+            && let Some(parsed) = sanitize_relay_pref_id(s)
+        {
+            prefs.preferred_official_relay_id = parsed;
+        }
+    }
+    if let Some(v) = f.get("relay_sync_enabled").and_then(|x| x.value.as_bool()) {
+        prefs.relay_sync_enabled = v;
+    }
+    if let Some(v) = f.get("relay_sync_include_keys").and_then(|x| x.value.as_bool()) {
+        prefs.relay_sync_include_keys = v;
+    }
+    if let Some(v) = f.get("boss_key_enabled").and_then(|x| x.value.as_bool()) {
+        prefs.boss_key_enabled = v;
+    }
+    if let Some(s) = f.get("boss_key_shortcut").and_then(|x| x.value.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 64 {
+            prefs.boss_key_shortcut = trimmed.to_owned();
+        }
+    }
+    if let Some(v) = f.get("boss_key_mute_audio").and_then(|x| x.value.as_bool()) {
+        prefs.boss_key_mute_audio = v;
+    }
+    if let Some(v) = f.get("boss_key_hide_tray").and_then(|x| x.value.as_bool()) {
+        prefs.boss_key_hide_tray = v;
+    }
+    if let Some(s) = f.get("connection_route_mode").and_then(|x| x.value.as_str()) {
+        prefs.connection_route_mode = kuku_remote::p2p_config::ConnectionRouteMode::parse(s)
+            .as_str()
+            .to_owned();
+    }
+    if let Some(s) = f.get("relay_transport_mode").and_then(|x| x.value.as_str()) {
+        prefs.relay_transport_mode = kuku_remote::p2p_config::RelayTransportMode::parse(s)
+            .as_str()
+            .to_owned();
+    }
+    if let Some(v) = f.get("relay_disable_dscp").and_then(|x| x.value.as_bool()) {
+        prefs.relay_disable_dscp = v;
+    }
+    if let Some(s) = f.get("direct_encryption_mode").and_then(|x| x.value.as_str()) {
+        prefs.direct_encryption_mode = kuku_proto::DirectCipherMode::parse_pref(s)
+            .as_str()
+            .to_owned();
+    }
+    if let Some(v) = f.get("allow_wan_p2p_unencrypted").and_then(|x| x.value.as_bool()) {
+        prefs.allow_wan_p2p_unencrypted = v;
+    }
+    if let Some(s) = f.get("host_min_direct_encryption_mode").and_then(|x| x.value.as_str()) {
+        prefs.host_min_direct_encryption_mode = kuku_proto::DirectCipherMode::parse_min_floor(s)
+            .as_str()
+            .to_owned();
+    }
+    apply_ui_preferences_runtime(prefs);
+}
+
+pub fn apply_ui_preferences_patch(
+    prefs: &mut UiPreferencesView,
+    patch: &UiPreferencesPatch<'_>,
+) {
     if let Some(lang) = patch.language.and_then(sanitize_pref_token) {
         prefs.language = Some(lang);
     }
@@ -2384,7 +2596,6 @@ pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>
     }
     if let Some(flag) = patch.prefer_official_relay_only {
         prefs.prefer_official_relay_only = flag;
-        kuku_remote::set_prefer_official_relay_only(flag);
     }
     if let Some(keep_conn) = patch.keep_connection_on_stage_exit {
         prefs.keep_connection_on_stage_exit = keep_conn;
@@ -2397,6 +2608,12 @@ pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>
         .and_then(sanitize_relay_pref_id)
     {
         prefs.preferred_self_hosted_relay_id = next_relay_id;
+    }
+    if let Some(next_official_id) = patch
+        .preferred_official_relay_id
+        .and_then(sanitize_relay_pref_id)
+    {
+        prefs.preferred_official_relay_id = next_official_id;
     }
     if let Some(sync_en) = patch.relay_sync_enabled {
         prefs.relay_sync_enabled = sync_en;
@@ -2448,16 +2665,39 @@ pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>
                 .as_str()
                 .to_owned();
     }
-    kuku_remote::p2p_config::apply_transport_prefs(
-        Some(&prefs.connection_route_mode),
-        Some(&prefs.relay_transport_mode),
-        Some(prefs.relay_disable_dscp),
-    );
-    kuku_remote::p2p_config::apply_direct_encryption_prefs(
-        Some(&prefs.direct_encryption_mode),
-        Some(prefs.allow_wan_p2p_unencrypted),
-        Some(&prefs.host_min_direct_encryption_mode),
-    );
+    apply_ui_preferences_runtime(prefs);
+}
+
+pub fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
+    if kuku_remote::portable::is_portable_mode() {
+        let pub_prefs = fs::read_to_string(
+            data_dir.join(kuku_remote::portable::PORTABLE_PREFS_PUBLIC_FILE),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str::<PortablePublicUiPrefs>(&s).ok())
+        .unwrap_or_default();
+        return UiPreferencesView {
+            language: pub_prefs.language.as_deref().and_then(sanitize_pref_token),
+            theme: pub_prefs.theme.as_deref().and_then(sanitize_pref_token),
+            ..UiPreferencesView::default()
+        };
+    }
+    fs::read_to_string(data_dir.join("ui_preferences.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>) -> UiPreferencesView {
+    let mut prefs = load_ui_preferences(data_dir);
+    apply_ui_preferences_patch(&mut prefs, patch);
+    if kuku_remote::portable::is_read_only_portable() {
+        return prefs;
+    }
+    if kuku_remote::portable::is_portable_mode() {
+        persist_portable_public_ui_prefs(data_dir, &prefs);
+        return prefs;
+    }
     if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let tmp = data_dir.join("ui_preferences.json.tmp");
         if fs::write(&tmp, json).is_ok() {
@@ -2528,6 +2768,23 @@ pub fn is_stage_remote_window_label(label: &str) -> bool {
 pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--ota-boot-guard") {
+            let child_pid = raw_args
+                .get(pos + 1)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let dir_s = raw_args.get(pos + 2).map(String::as_str).unwrap_or("");
+            if !dir_s.is_empty() {
+                let code = ota_rollback::run_ota_boot_guard_blocking(child_pid, Path::new(dir_s));
+                return Some(code);
+            }
+            return Some(0);
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -2561,10 +2818,12 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
                 raw_args.get(pos + 2),
                 raw_args.get(pos + 3),
             ) {
+                let old_ver = raw_args.get(pos + 4).map(String::as_str);
                 let code = ota_updater::run_elevated_windows_core_ota_helper(
                     Path::new(staged_s),
                     Path::new(target_s),
                     ver_s,
+                    old_ver,
                 );
                 return Some(code);
             }
@@ -2676,6 +2935,71 @@ mod tests {
         })
         .join()
         .expect("startup/session helpers must not panic on bare OS thread");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_official_relay_id_persists_clears_and_deserializes_legacy_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-official-relay-pref-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Legacy JSON without `preferred_official_relay_id`
+        let legacy = serde_json::json!({
+            "language": "zh",
+            "theme": "dark",
+            "prefer_official_relay_only": false
+        });
+        fs::write(dir.join("ui_preferences.json"), legacy.to_string())
+            .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert_eq!(loaded_legacy.preferred_official_relay_id, None);
+
+        // Save specific official relay node ID
+        let saved = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                preferred_official_relay_id: Some("relay-hk-01"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            saved.preferred_official_relay_id.as_deref(),
+            Some("relay-hk-01")
+        );
+        assert_eq!(
+            load_ui_preferences(&dir).preferred_official_relay_id.as_deref(),
+            Some("relay-hk-01")
+        );
+
+        // Clear via empty string and `__auto__`
+        let cleared_empty = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                preferred_official_relay_id: Some(""),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cleared_empty.preferred_official_relay_id, None);
+
+        let _ = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                preferred_official_relay_id: Some("relay-sg-02"),
+                ..Default::default()
+            },
+        );
+        let cleared_auto = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                preferred_official_relay_id: Some("__auto__"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cleared_auto.preferred_official_relay_id, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

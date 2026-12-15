@@ -1,19 +1,275 @@
 //! Official Relays, Self-Hosted Relays, Private Cloud & Network Proxy view for `kuku-remote-lite`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cpui::{IconName, Ui};
 use kuku_remote::system_proxy::NetworkProxyMode;
 use kuku_remote_backend::ops;
 
-use crate::state::{short_id, LiteAppState, LiteMsg};
+use crate::state::{short_id, Lang, LiteAppState, LiteMsg};
+
+fn format_rtt_suffix(rtts: &HashMap<String, Option<u32>>, id: &str, lang: Lang) -> String {
+    match rtts.get(id) {
+        Some(Some(ms)) => format!(" · {ms} ms"),
+        Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
+        None => String::new(),
+    }
+}
+
+fn render_rtt_badge(
+    ui: &mut Ui<'_>,
+    rtts: &HashMap<String, Option<u32>>,
+    id: &str,
+    lang: Lang,
+) {
+    match rtts.get(id) {
+        Some(Some(ms)) if *ms < 60 => {
+            ui.badge(format!("{ms} ms")).success();
+        }
+        Some(Some(ms)) if *ms < 150 => {
+            ui.badge(format!("{ms} ms")).warning();
+        }
+        Some(Some(ms)) => {
+            ui.badge(format!("{ms} ms"));
+        }
+        Some(None) => {
+            ui.badge(lang.pick("测速超时", "Timeout")).danger();
+        }
+        None => {}
+    }
+}
 
 pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let backend = Arc::clone(&state.backend);
     let theme = ui.theme();
+    let probing = state.is_busy("relay_probe");
+    let effective_sh_id = state.effective_self_hosted_relay_id();
+    let has_sh_or_private =
+        !state.self_hosted_relays.is_empty() || state.private_cloud.enabled;
 
     ui.column().w_fill().gap(14).children(|ui| {
+        // Card 0: Active Relay Routing & Transport Controls
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Globe).size(18).text_color(theme.accent);
+                    ui.heading(lang.pick("中继节点选择与传输路由", "Relay Routing & Transport"));
+                    ui.spacer();
+                    ui.badge(state.active_relay_summary()).primary();
+                });
+                ui.text(lang.pick(
+                    "选择全局优先使用的中继通道与具体官方中继节点；若已配置自建中继，可切换为「使用官方签名中继节点」以走官方加速线路。",
+                    "Choose your preferred relay channel and specific official relay node. Switch channel to Official Relays to bypass self-hosted defaults.",
+                ))
+                .text_sm()
+                .muted();
+
+                if has_sh_or_private {
+                    let mut sh_opts: Vec<(String, String)> = state
+                        .self_hosted_relays
+                        .iter()
+                        .map(|sh| {
+                            let suffix = format_rtt_suffix(&state.relay_rtts, &sh.id, lang);
+                            (
+                                sh.id.clone(),
+                                format!(
+                                    "{}: {}{suffix}",
+                                    lang.pick("自建", "Self-Hosted"),
+                                    sh.name
+                                ),
+                            )
+                        })
+                        .collect();
+                    if state.private_cloud.enabled {
+                        let suffix =
+                            format_rtt_suffix(&state.relay_rtts, "private-cloud", lang);
+                        sh_opts.push((
+                            "private-cloud".to_owned(),
+                            format!(
+                                "{} ({}){suffix}",
+                                lang.pick("私有云节点", "Private Cloud"),
+                                state.private_cloud.ws_url
+                            ),
+                        ));
+                    }
+                    sh_opts.push((
+                        kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned(),
+                        lang.pick(
+                            "使用官方签名中继节点（忽略自建默认）",
+                            "Use Official Signed Relays (override self-hosted)",
+                        )
+                        .to_owned(),
+                    ));
+                    let mut selected_sh = effective_sh_id.clone();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(lang.pick("优先中继通道", "Relay Channel"))
+                            .text_sm()
+                            .font_semibold()
+                            .w(115);
+                        if ui.select(&mut selected_sh, &sh_opts).changed() {
+                            state.select_preferred_self_hosted_relay(selected_sh);
+                            state.toast(
+                                lang.pick("优先中继通道已保存", "Relay channel preference saved"),
+                                false,
+                            );
+                        }
+                    });
+                }
+
+                let mut off_opts: Vec<(String, String)> = vec![(
+                    String::new(),
+                    lang.pick(
+                        "自动选择最低延迟官方节点（推荐）",
+                        "Auto (Lowest Latency · Recommended)",
+                    )
+                    .to_owned(),
+                )];
+                for node in &state.official_relays {
+                    let suffix = format_rtt_suffix(&state.relay_rtts, &node.node_id, lang);
+                    off_opts.push((
+                        node.node_id.clone(),
+                        format!("{} ({}){suffix}", node.display_name, node.region),
+                    ));
+                }
+                if !state.preferred_official_relay_id.is_empty()
+                    && !off_opts
+                        .iter()
+                        .any(|(id, _)| id == &state.preferred_official_relay_id)
+                {
+                    let id = state.preferred_official_relay_id.clone();
+                    off_opts.push((id.clone(), format!("{id} ({})", lang.pick("已保存", "Saved"))));
+                }
+                let mut selected_off = state.preferred_official_relay_id.clone();
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                    ui.text(lang.pick("官方中继节点", "Official Node"))
+                        .text_sm()
+                        .font_semibold()
+                        .w(115);
+                    if ui.select(&mut selected_off, &off_opts).changed() {
+                        state.select_preferred_official_relay(selected_off);
+                    }
+                    if ui
+                        .button(lang.pick("节点测速", "Probe Latency"))
+                        .icon(IconName::Zap)
+                        .outline()
+                        .small()
+                        .loading(probing)
+                        .clicked()
+                    {
+                        state.probe_all_relay_rtts();
+                    }
+                    if ui
+                        .button(lang.pick("刷新官方节点", "Refresh"))
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        let b = Arc::clone(&backend);
+                        state.spawn_backend(async move {
+                            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&b).await)
+                        });
+                    }
+                });
+
+                if ui
+                    .switch(
+                        &mut state.prefer_official_relay_only,
+                        lang.pick(
+                            "仅使用官方直管骨干中继（跳过第三方/社区贡献节点）",
+                            "Official managed backbone only (skip community-contributed relays)",
+                        ),
+                    )
+                    .changed()
+                {
+                    let only = state.prefer_official_relay_only;
+                    let saved = ops::sync_ui_preferences_patch(
+                        kuku_remote_backend::UiPreferencesPatch {
+                            prefer_official_relay_only: Some(only),
+                            ..Default::default()
+                        },
+                        &backend,
+                    );
+                    state.sync_relay_prefs_from_ui_prefs(&saved);
+                }
+
+                ui.separator();
+                let route_opts = [
+                    (
+                        "p2p_first".to_owned(),
+                        lang.pick("优先 P2P 直连，失败再走中继", "P2P First (Relay Fallback)")
+                            .to_owned(),
+                    ),
+                    (
+                        "force_relay".to_owned(),
+                        lang.pick("强制全程走中继（跳过直连探测）", "Force Relay Always")
+                            .to_owned(),
+                    ),
+                ];
+                let transport_opts = [
+                    (
+                        "auto".to_owned(),
+                        lang.pick("自动选择最佳传输协议", "Auto Transport")
+                            .to_owned(),
+                    ),
+                    (
+                        "tcp_ws_only".to_owned(),
+                        lang.pick("仅 TCP/WSS（禁 QUIC/UDP 限流环境）", "TCP/WSS Only")
+                            .to_owned(),
+                    ),
+                ];
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                    if ui
+                        .select(&mut state.connection_route_mode, &route_opts)
+                        .changed()
+                    {
+                        let mode = state.connection_route_mode.clone();
+                        let saved = ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                connection_route_mode: Some(&mode),
+                                ..Default::default()
+                            },
+                            &backend,
+                        );
+                        state.sync_relay_prefs_from_ui_prefs(&saved);
+                    }
+                    if ui
+                        .select(&mut state.relay_transport_mode, &transport_opts)
+                        .changed()
+                    {
+                        let tmode = state.relay_transport_mode.clone();
+                        let saved = ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                relay_transport_mode: Some(&tmode),
+                                ..Default::default()
+                            },
+                            &backend,
+                        );
+                        state.sync_relay_prefs_from_ui_prefs(&saved);
+                    }
+                    if ui
+                        .switch(
+                            &mut state.relay_disable_dscp,
+                            lang.pick("关闭 DSCP QoS 标记", "Disable DSCP"),
+                        )
+                        .changed()
+                    {
+                        let no_dscp = state.relay_disable_dscp;
+                        let saved = ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                relay_disable_dscp: Some(no_dscp),
+                                ..Default::default()
+                            },
+                            &backend,
+                        );
+                        state.sync_relay_prefs_from_ui_prefs(&saved);
+                    }
+                });
+            });
+        });
+
         // Card 1: Self-Hosted Relay Nodes & Bundle Sync
         ui.card().w_fill().children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
@@ -65,6 +321,11 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                                 node.connection_mode.as_deref().unwrap_or("auto"),
                                             )
                                             .primary();
+                                            if node.id == effective_sh_id {
+                                                ui.badge(lang.pick("当前默认", "Active"))
+                                                    .success();
+                                            }
+                                            render_rtt_badge(ui, &state.relay_rtts, &node.id, lang);
                                         },
                                     );
                                     ui.text(&node.ws_url)
@@ -74,6 +335,53 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .truncate();
                                 });
                                 ui.row().gap(6).items_center().children(|ui| {
+                                    if node.id != effective_sh_id
+                                        && ui
+                                            .button(lang.pick("设为默认", "Set Default"))
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        state.select_preferred_self_hosted_relay(node.id.clone());
+                                        state.toast(
+                                            lang.pick(
+                                                "已设为默认优先中继",
+                                                "Default relay updated",
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    let next_conn =
+                                        if node.connection_mode.as_deref() == Some("relay_only") {
+                                            "auto"
+                                        } else {
+                                            "relay_only"
+                                        };
+                                    if ui
+                                        .button(format!(
+                                            "{}: {}",
+                                            lang.pick("路由", "Route"),
+                                            node.connection_mode.as_deref().unwrap_or("auto")
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        match ops::update_self_hosted_relay(
+                                            node.id.clone(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(next_conn.to_owned()),
+                                            None,
+                                            &backend,
+                                        ) {
+                                            Ok(updated) => state.self_hosted_relays = updated,
+                                            Err(err) => state.toast(err, true),
+                                        }
+                                    }
                                     let next_link = match node.link_mode.as_deref() {
                                         Some("https_stream") => "https_poll",
                                         Some("https_poll") => "auto",
@@ -276,6 +584,17 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     ui.heading(lang.pick("私有云信令节点 (Private Cloud)", "Private Cloud Node"));
                     ui.spacer();
                     if state.private_cloud.enabled {
+                        if effective_sh_id == "private-cloud" {
+                            ui.badge(lang.pick("当前默认", "Active")).success();
+                        } else if ui
+                            .button(lang.pick("设为默认", "Set Default"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            state.select_preferred_self_hosted_relay("private-cloud".to_owned());
+                        }
+                        render_rtt_badge(ui, &state.relay_rtts, "private-cloud", lang);
                         ui.badge(lang.pick("已启用", "Enabled")).success();
                     } else {
                         ui.badge(lang.pick("未启用", "Disabled"));
@@ -375,7 +694,7 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             });
         });
 
-        // Card 3: Official Relays Snapshot
+        // Card 3: Official Relays Snapshot & Interactive Selection
         ui.card().w_fill().children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -386,6 +705,25 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         state.official_relays.len()
                     ));
                     ui.spacer();
+                    if !state.preferred_official_relay_id.is_empty()
+                        && ui
+                            .button(lang.pick("恢复自动选优", "Use Auto"))
+                            .outline()
+                            .small()
+                            .clicked()
+                    {
+                        state.select_preferred_official_relay(String::new());
+                    }
+                    if ui
+                        .button(lang.pick("测速", "Ping"))
+                        .icon(IconName::Zap)
+                        .outline()
+                        .small()
+                        .loading(probing)
+                        .clicked()
+                    {
+                        state.probe_all_relay_rtts();
+                    }
                     if ui
                         .button(lang.pick("刷新官方节点", "Refresh Official"))
                         .icon(IconName::Refresh)
@@ -407,20 +745,55 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     .text_sm()
                     .muted();
                 } else {
-                    for node in &state.official_relays {
+                    let official_list = state.official_relays.clone();
+                    for node in official_list {
+                        let is_selected = state.preferred_official_relay_id == node.node_id;
                         ui.row()
                             .w_fill()
                             .px(10)
-                            .py(6)
+                            .py(8)
                             .gap(8)
                             .bg_muted()
                             .rounded_md()
                             .items_center()
                             .children(|ui| {
                                 ui.badge(&node.region);
-                                ui.text(format!("{} — {}", node.display_name, node.ws_url))
-                                    .text_sm()
-                                    .truncate();
+                                ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                    ui.row().w_fill().min_w(0).gap(6).items_center().children(|ui| {
+                                        ui.text(&node.display_name).font_semibold().truncate();
+                                        if is_selected {
+                                            ui.badge(lang.pick("当前已选", "Selected")).success();
+                                        }
+                                        render_rtt_badge(
+                                            ui,
+                                            &state.relay_rtts,
+                                            &node.node_id,
+                                            lang,
+                                        );
+                                    });
+                                    ui.text(&node.ws_url)
+                                        .text_sm()
+                                        .muted()
+                                        .mono()
+                                        .truncate();
+                                });
+                                if is_selected {
+                                    if ui
+                                        .button(lang.pick("恢复自动", "Auto"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        state.select_preferred_official_relay(String::new());
+                                    }
+                                } else if ui
+                                    .button(lang.pick("选择此节点", "Select"))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.select_preferred_official_relay(node.node_id.clone());
+                                }
                             });
                     }
                 }

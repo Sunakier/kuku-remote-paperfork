@@ -14,6 +14,7 @@ export type StreamQualityPreset =
 
 export interface ResolveStreamQualityOptions {
   forceNative1To1?: boolean;
+  isRelay?: boolean;
   viewerPhysicalShortPx?: number;
   viewerPhysicalLongPx?: number;
   targetWidthPx?: number;
@@ -46,6 +47,9 @@ export function resolveStreamQualityWire(
       return { wirePreset: "original", maxHeightPx: null };
     case "auto":
     default: {
+      if (options?.isRelay) {
+        return { wirePreset: "auto", maxHeightPx: null };
+      }
       if (options?.forceNative1To1) {
         return { wirePreset: "original", maxHeightPx: null };
       }
@@ -95,6 +99,7 @@ export interface RemoteSessionLiveMeta {
   addr?: string;
   is_lan?: boolean;
   direct_network?: DirectNetwork | null;
+  effective_encryption_mode?: DirectCipherMode | null;
   local_nic_hash?: number;
   capture_ms?: number;
   encode_ms?: number;
@@ -135,6 +140,10 @@ export interface EntitlementPolicy {
 }
 
 export type TransportPathKind = "direct_p2p" | "official_relay" | "self_hosted_relay";
+
+export function isRelayTransportKind(kind?: TransportPathKind | string | null): boolean {
+  return kind === "official_relay" || kind === "self_hosted_relay";
+}
 
 export type DirectNetwork = "lan" | "routed_lan" | "wan" | "other";
 
@@ -346,6 +355,7 @@ export interface MeshNodeSummary {
   krp_port: number;
   lan_addrs: string[];
   wan_addrs?: string[];
+  wol_enabled?: boolean;
   wol_macs?: string[];
   wol_broadcast_addrs?: string[];
   requires_pin: boolean;
@@ -684,6 +694,138 @@ export interface SavedHostBookmark {
   host_name: string;
   addr: string;
   security_pin?: string | null;
+  peer_code?: string | null;
+  updated_at_ms?: number;
+}
+
+/**
+ * Returns `true` ONLY for desktop hosts that support capture-excluded privacy blackout
+ * (Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `sharingType = .none` / desktop virtual curtain).
+ * Explicitly returns `false` for Android, iOS, KuKuVM, HarmonyOS mobile, and headless Linux servers
+ * where a screen blackout overlay would black out the remote capture stream itself.
+ */
+export function supportsCaptureExcludedPrivacyBlackout(
+  target: RemoteTargetSummary | null | undefined,
+  host?: ConnectedHostView | null | undefined
+): boolean {
+  const nk = (target?.capabilities?.node_kind ?? "") as string;
+  if (
+    nk === "android_device" ||
+    nk === "android_vm" ||
+    nk === "kuku_vm_instance" ||
+    nk === "ios_device" ||
+    nk === "harmony_device" ||
+    nk === "harmony_os_mobile" ||
+    nk === "linux_server"
+  ) {
+    return false;
+  }
+  const plat = (host?.host_platform ?? "").toLowerCase();
+  if (
+    plat.includes("android") ||
+    plat.includes("ios") ||
+    plat.includes("iphone") ||
+    plat.includes("ipad") ||
+    plat.includes("harmony") ||
+    plat.includes("ohos")
+  ) {
+    return false;
+  }
+  if (
+    nk === "windows_desktop" ||
+    nk === "mac_os_desktop" ||
+    nk === "macos_desktop" ||
+    nk === "linux_desktop" ||
+    nk === "harmony_os_desktop"
+  ) {
+    return true;
+  }
+  const isDesktopPlatform =
+    Boolean(target?.capabilities?.desktop) ||
+    plat.includes("win") ||
+    plat.includes("mac") ||
+    plat.includes("darwin") ||
+    plat.includes("linux");
+  if (!isDesktopPlatform) {
+    return false;
+  }
+  if (target?.capabilities?.android?.supports_amoled_blackout_keepawake === true) {
+    return true;
+  }
+  return Boolean(target?.capabilities?.desktop);
+}
+
+export function extractBookmarkPeerCode(
+  bookmark: Pick<SavedHostBookmark, "peer_code" | "addr">
+): string | null {
+  const rawPeer = (bookmark.peer_code ?? "").replace(/\s+/g, "").trim();
+  if (/^\d{6,12}$/.test(rawPeer)) {
+    return rawPeer;
+  }
+  const addr = (bookmark.addr ?? "").trim();
+  if (addr.startsWith("peer:")) {
+    const fromAddr = addr.slice(5).replace(/\s+/g, "").trim();
+    if (/^\d{6,12}$/.test(fromAddr)) {
+      return fromAddr;
+    }
+  }
+  return null;
+}
+
+export function formatPeerCodeDigits(raw?: string | null): string {
+  const clean = (raw ?? "").replace(/\s+/g, "").trim();
+  if (!clean) return "";
+  return clean.replace(/(\d{3})(?=\d)/g, "$1 ");
+}
+
+export function formatBookmarkAddressLabel(
+  bookmark: Pick<SavedHostBookmark, "peer_code" | "addr">
+): string {
+  const code = extractBookmarkPeerCode(bookmark);
+  const formattedCode = code ? formatPeerCodeDigits(code) : "";
+  const addr = (bookmark.addr ?? "").trim();
+  if (formattedCode) {
+    if (!addr || addr === `peer:${code}`) {
+      return `ID ${formattedCode}`;
+    }
+    return `ID ${formattedCode} · ${addr}`;
+  }
+  return addr;
+}
+
+export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] {
+  const merged: SavedHostBookmark[] = [];
+  for (const item of list) {
+    const cleanId = (item.host_id ?? "").trim();
+    const cleanAddr = (item.addr ?? "").trim();
+    const cleanCode = extractBookmarkPeerCode(item);
+    const existingIdx = merged.findIndex(
+      (b) =>
+        (cleanId && b.host_id === cleanId) ||
+        (cleanAddr && b.addr === cleanAddr) ||
+        (cleanCode && extractBookmarkPeerCode(b) === cleanCode)
+    );
+    if (existingIdx < 0) {
+      merged.push(item);
+      continue;
+    }
+    const prev = merged[existingIdx];
+    const prevTs = prev.updated_at_ms ?? 0;
+    const itemTs = item.updated_at_ms ?? 0;
+    const newer = itemTs >= prevTs ? item : prev;
+    const older = itemTs >= prevTs ? prev : item;
+    merged[existingIdx] = {
+      ...older,
+      ...newer,
+      host_id: newer.host_id || older.host_id,
+      host_name: newer.host_name || older.host_name,
+      addr: newer.addr || older.addr,
+      security_pin: newer.security_pin ?? older.security_pin ?? null,
+      peer_code: newer.peer_code || older.peer_code || null,
+      updated_at_ms: Math.max(prevTs, itemTs) || undefined,
+    };
+  }
+  return merged;
 }
 
 export interface DisplayResolutionOption {
@@ -898,6 +1040,68 @@ export interface AgentHostStatusView {
   external_wan_port?: number;
   enable_local_upnp?: boolean;
   upnp_mapped_addr?: string | null;
+  wol_enabled?: boolean;
+  wol_selected_macs?: string[];
+  wol_broadcast_addrs?: string[];
+  wol_bios_confirmed?: boolean;
+  wol_verified_at_ms?: number;
+  wol_verified_macs?: string[];
+  wol_verified_os_ready?: boolean;
+}
+
+export interface LocalWolAdapterInfo {
+  id: string;
+  display_name: string;
+  mac: string;
+  ipv4?: string | null;
+  broadcast_addr?: string | null;
+  is_wireless: boolean;
+  is_up: boolean;
+  os_wol_supported?: boolean | null;
+  os_wol_enabled?: boolean | null;
+  os_detail: string;
+}
+
+export interface LocalWolCheckItem {
+  key: string;
+  status: "pass" | "warn" | "fail" | "pending" | string;
+  blocking: boolean;
+  title: string;
+  detail: string;
+  fix_hint?: string | null;
+}
+
+export interface LocalWolReadinessReport {
+  platform: string;
+  supported: boolean;
+  can_auto_configure_os: boolean;
+  fast_startup_enabled?: boolean | null;
+  macos_womp_enabled?: boolean | null;
+  adapters: LocalWolAdapterInfo[];
+  checks: LocalWolCheckItem[];
+  os_ready: boolean;
+  recommended_macs: string[];
+  recommended_broadcast_addrs: string[];
+}
+
+export interface LocalWolVerifyResult {
+  ok: boolean;
+  verified_at_ms: number;
+  verified_macs: string[];
+  broadcast_addrs: string[];
+  packets_sent: number;
+  destinations_tried: number;
+  online_lan_peer_count: number;
+  readiness: LocalWolReadinessReport;
+  failure_reason?: string | null;
+}
+
+export interface LocalWolOsSetupResult {
+  applied: boolean;
+  requires_elevation: boolean;
+  message: string;
+  manual_commands: string[];
+  readiness: LocalWolReadinessReport;
 }
 
 export interface TrustedControllerEntry {
@@ -1365,4 +1569,36 @@ export interface StageTabMergeHoverEvent {
   hostId?: string | null;
   title?: string | null;
   insertIndex?: number | null;
+}
+
+export interface AutoRollbackNotice {
+  fromVersion: string;
+  toVersion: string;
+  track: string;
+  trigger: string;
+  reasonCode: string;
+  crashSummary: string;
+  diagLogExcerpt?: string | null;
+  occurredAtMs: number;
+}
+
+export interface OtaRollbackStatusView {
+  canRollback: boolean;
+  track?: string | null;
+  fromVersion?: string | null;
+  toVersion?: string | null;
+  fromSource?: string | null;
+  updatedAtMs?: number | null;
+  allowRollback: boolean;
+  suppressedVersions: string[];
+  autoRollbackNotice?: AutoRollbackNotice | null;
+  hasPendingFeedback: boolean;
+}
+
+export interface RollbackFeedbackInput {
+  submitFeedback: boolean;
+  reasons: string[];
+  userNote: string;
+  includeDiagLog: boolean;
+  anonymous: boolean;
 }

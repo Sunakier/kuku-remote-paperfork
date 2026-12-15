@@ -17,6 +17,7 @@ pub mod net_profile;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;
+mod piv_software;
 pub mod portmap;
 pub mod portable;
 pub mod preflight;
@@ -24,12 +25,12 @@ pub mod pty;
 pub mod relay_bundle;
 pub mod server;
 pub mod shortcut;
-#[cfg(feature = "piv")]
 pub mod sync;
 pub mod system_proxy;
 pub mod udp_fast;
 pub mod udp_stream;
 pub mod vault;
+pub mod wol;
 pub mod ws;
 
 /// Atomically updates an [`AtomicUsize`] via CAS without relying on unstable/deprecated aliases.
@@ -112,7 +113,7 @@ pub use e2ee::{
     active_controller_identity, append_security_audit_record, compute_pin_channel_binding,
     default_trusted_controller_scopes, ed25519_pubkey_fingerprint, get_global_pinned_host_key,
     init_global_controller_identity, init_global_pinned_hosts, is_client_e2ee_init_frame,
-    is_direct_bulk_file_chunk_json, is_direct_bulk_media_binary, is_relay_allowed_krp_ws_frame,
+    is_direct_bulk_media_binary, is_relay_allowed_krp_ws_frame,
     is_sealed_secret_at_rest, open_secret_at_rest, read_recent_security_audit_records,
     remove_global_pinned_host_key, seal_secret_at_rest, transcript_sas_code,
     verify_controller_transcript_signature, verify_dynamic_token_channel_binding,
@@ -160,10 +161,10 @@ pub use shortcut::{
     create_windows_remote_shortcut, wrap_png_in_ico,
 };
 pub use vault::{
-    PersistedMcpLocalPolicy, SavedHostBookmark, atomic_write_bytes, atomic_write_string,
-    load_mcp_local_policy, load_or_create_master_key, load_saved_host_bookmarks, open_pin,
-    read_mcp_audit_tail, resolve_remote_data_dir, save_mcp_local_policy,
-    save_saved_host_bookmarks, seal_pin, with_migrate_lock,
+    PersistedMcpLocalPolicy, SavedHostBookmark, ZeroizingBytes, ZeroizingString, ZeroizingVec,
+    atomic_write_bytes, atomic_write_string, load_mcp_local_policy, load_or_create_master_key,
+    load_saved_host_bookmarks, open_pin, read_mcp_audit_tail, resolve_remote_data_dir,
+    save_mcp_local_policy, save_saved_host_bookmarks, seal_pin, with_migrate_lock,
 };
 pub use ws::{base64_decode, base64_encode, rustls_http_client_config};
 

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.BatteryManager
@@ -321,7 +322,12 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("MediaProjectionManager unavailable on this device")
             return
         }
-        startActivityForResult(invoke, mpm.createScreenCaptureIntent(), "onMediaProjectionResult")
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        startActivityForResult(invoke, captureIntent, "onMediaProjectionResult")
     }
 
     private fun requestOptionalCaptureRuntimePermissions() {
@@ -664,9 +670,16 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun setBlackoutKeepAwake(invoke: Invoke) {
         val enabled = invoke.parseArgs(BlackoutArgs::class.java).enabled
-        KukuAccessibilityService.instance?.setBlackoutOverlayEnabled(enabled)
+        if (enabled) {
+            KukuAccessibilityService.instance?.setBlackoutOverlayEnabled(false)
+            invoke.reject(
+                "CAPABILITY_UNSUPPORTED: Android 系统录屏无法排除本地黑屏遮罩，手机被控端暂不支持隐私防窥黑屏",
+            )
+            return
+        }
+        KukuAccessibilityService.instance?.setBlackoutOverlayEnabled(false)
         val ret = JSObject()
-        ret.put("enabled", enabled)
+        ret.put("enabled", false)
         invoke.resolve(ret)
     }
 

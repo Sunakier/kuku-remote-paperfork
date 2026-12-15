@@ -374,6 +374,17 @@ impl RgbaBilinearRowScaler {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn convert_rgba_row_pair_to_nv12_scalar_tail(
     r0: &[u8],
@@ -423,7 +434,20 @@ fn convert_rgba_row_pair_to_nv12_scalar_tail(
 }
 
 /// Bit-exact AVX2 BT.709 studio-swing `RGBA -> NV12` row-pair kernel (`16x2` pixels per step).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        test
+    )
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[target_feature(enable = "avx2")]
 unsafe fn convert_rgba_band_to_nv12_avx2(
     rgba: &[u8],
@@ -548,7 +572,20 @@ unsafe fn convert_rgba_band_to_nv12_avx2(
 }
 
 /// Bit-exact SSSE3 BT.709 studio-swing `RGBA -> NV12` row-pair fallback (`8x2` pixels per step).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        test
+    )
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[target_feature(enable = "ssse3")]
 unsafe fn convert_rgba_band_to_nv12_ssse3(
     rgba: &[u8],
@@ -638,6 +675,17 @@ unsafe fn convert_rgba_band_to_nv12_ssse3(
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn convert_rgba_band_to_nv12(
     rgba: &[u8],
     src_stride: usize,
@@ -674,7 +722,17 @@ fn convert_rgba_band_to_nv12(
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy)]
 enum Nv12BandKind {
     Unscaled {
@@ -688,7 +746,17 @@ enum Nv12BandKind {
     },
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 struct Nv12BandTask {
     kind: Nv12BandKind,
     rgba_ptr: *const u8,
@@ -703,14 +771,41 @@ struct Nv12BandTask {
 // SAFETY: Each band task operates on disjoint output `(y_ptr, uv_ptr)` slices and read-only
 // `rgba_ptr`, and the submitting thread blocks on `done_rx` before returning so all slices outlive
 // worker execution.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
 unsafe impl Send for Nv12BandTask {}
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 struct Nv12WorkerPool {
     workers: [std::sync::mpsc::SyncSender<Nv12BandTask>; 3],
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 impl Nv12WorkerPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<Nv12WorkerPool> = std::sync::OnceLock::new();
@@ -745,7 +840,17 @@ impl Nv12WorkerPool {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn run_nv12_band_task(rgba: &[u8], kind: Nv12BandKind, yb: &mut [u8], uvb: &mut [u8]) {
     match kind {
         Nv12BandKind::Unscaled {
@@ -759,7 +864,17 @@ fn run_nv12_band_task(rgba: &[u8], kind: Nv12BandKind, yb: &mut [u8], uvb: &mut 
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn dispatch_nv12_bands(
     rgba: &[u8],
     w: usize,
@@ -830,7 +945,17 @@ fn dispatch_nv12_bands(
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn rgba_to_nv12_into_slice(
     rgba: &[u8],
     src_w: u32,
@@ -877,6 +1002,17 @@ pub(crate) fn rgba_to_nv12_into_slice(
     Ok(())
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy)]
 struct ScaledNv12Params {
     src_stride: usize,
@@ -887,7 +1023,17 @@ struct ScaledNv12Params {
     x_taps_len: usize,
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn bilinear_sample_rgb(
     row_a: &[u8],
@@ -914,6 +1060,17 @@ fn bilinear_sample_rgb(
     (r, g, b)
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn convert_rgba_scaled_band_to_nv12(
     rgba: &[u8],
     params: ScaledNv12Params,
@@ -995,7 +1152,17 @@ fn convert_rgba_scaled_band_to_nv12(
 
 /// Fused single-pass RGBA8888 (`src_w x src_h`) -> BT.709 NV12 (`dst_w x dst_h`) converter directly
 /// into a preallocated `IMFMediaBuffer` slice (`0` intermediate heap allocations).
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux",
+    test
+))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn rgba_to_nv12_scaled_into_slice(
     rgba: &[u8],
     src_w: u32,
@@ -5244,7 +5411,974 @@ mod win_mf {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxFfmpegCodec {
+    H264Nvenc,
+    H264Vaapi,
+    H264Qsv,
+    Libx264,
+    HevcNvenc,
+    HevcVaapi,
+    HevcQsv,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxFfmpegCodec {
+    const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::H264Nvenc => "h264_nvenc",
+            Self::H264Vaapi => "h264_vaapi",
+            Self::H264Qsv => "h264_qsv",
+            Self::Libx264 => "libx264",
+            Self::HevcNvenc => "hevc_nvenc",
+            Self::HevcVaapi => "hevc_vaapi",
+            Self::HevcQsv => "hevc_qsv",
+        }
+    }
+
+    const fn is_hevc(self) -> bool {
+        matches!(self, Self::HevcNvenc | Self::HevcVaapi | Self::HevcQsv)
+    }
+
+    #[cfg(target_os = "linux")]
+    const fn is_hardware_accelerated(self) -> bool {
+        !matches!(self, Self::Libx264)
+    }
+
+    const fn output_format(self) -> &'static str {
+        if self.is_hevc() { "hevc" } else { "h264" }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_ffmpeg_args(
+    codec: LinuxFfmpegCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+) -> Vec<String> {
+    let fps = fps.clamp(5, 144);
+    let bps = bitrate_bps.clamp(150_000, 60_000_000);
+    let gop = fps.saturating_mul(4).clamp(60, 240);
+    let nvenc_bufsize = (bps / 2).max(150_000);
+    let is_vaapi = matches!(
+        codec,
+        LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+    );
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+    ];
+    if is_vaapi {
+        args.push("-vaapi_device".into());
+        args.push("/dev/dri/renderD128".into());
+    }
+    args.extend([
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "nv12".into(),
+        "-s".into(),
+        format!("{width}x{height}"),
+        "-r".into(),
+        fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+    if is_vaapi {
+        args.push("-vf".into());
+        args.push("format=nv12,hwupload".into());
+    }
+    args.push("-c:v".into());
+    args.push(codec.ffmpeg_name().into());
+
+    match codec {
+        LinuxFfmpegCodec::H264Nvenc | LinuxFfmpegCodec::HevcNvenc => {
+            args.extend([
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-zerolatency".into(),
+                "1".into(),
+                "-bf".into(),
+                "0".into(),
+                "-forced-idr".into(),
+                "1".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                nvenc_bufsize.to_string(),
+                "-aud".into(),
+                "1".into(),
+            ]);
+        }
+        LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi => {
+            args.extend([
+                "-rc_mode".into(),
+                "CBR".into(),
+                "-bf".into(),
+                "0".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+                "-aud".into(),
+                "1".into(),
+            ]);
+        }
+        LinuxFfmpegCodec::H264Qsv | LinuxFfmpegCodec::HevcQsv => {
+            args.extend([
+                "-preset".into(),
+                "veryfast".into(),
+                "-look_ahead".into(),
+                "0".into(),
+                "-async_depth".into(),
+                "1".into(),
+                "-bf".into(),
+                "0".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+                "-aud".into(),
+                "1".into(),
+            ]);
+        }
+        LinuxFfmpegCodec::Libx264 => {
+            args.extend([
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-bf".into(),
+                "0".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+                "-x264-params".into(),
+                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0"
+                    .into(),
+            ]);
+        }
+    }
+
+    args.extend([
+        "-f".into(),
+        codec.output_format().into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_annex_b_start_codes(raw: &[u8]) -> Vec<(usize, usize)> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    let len = raw.len();
+    while i + 3 <= len {
+        if i + 4 <= len && raw[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i, i + 4));
+            i += 4;
+        } else if raw[i..i + 3] == [0, 0, 1] {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+}
+
+#[cfg(test)]
+fn annex_b_au_has_keyframe(raw: &[u8], is_hevc: bool) -> bool {
+    let starts = find_annex_b_start_codes(raw);
+    for (idx, &(_, nal_start)) in starts.iter().enumerate() {
+        let nal_end = starts.get(idx + 1).map_or(raw.len(), |&(sc, _)| sc);
+        if nal_start >= nal_end {
+            continue;
+        }
+        if is_hevc {
+            if nal_start + 1 >= nal_end {
+                continue;
+            }
+            let nt = (raw[nal_start] >> 1) & 0x3f;
+            if nt == 19 || nt == 20 {
+                return true;
+            }
+        } else {
+            let nt = raw[nal_start] & 0x1f;
+            if nt == 5 || nt == 7 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn drain_annex_b_aus_from_buf(
+    acc: &mut Vec<u8>,
+    is_hevc: bool,
+    flush_vcl_tail: bool,
+    eof: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let starts = find_annex_b_start_codes(acc);
+    if starts.is_empty() {
+        if eof || acc.len() > 4 * 1024 * 1024 {
+            acc.clear();
+        } else if acc.len() > 3 {
+            let keep_from = acc.len() - 3;
+            acc.drain(..keep_from);
+        }
+        return Vec::new();
+    }
+
+    let closed_count = if flush_vcl_tail || eof {
+        starts.len()
+    } else {
+        starts.len().saturating_sub(1)
+    };
+    if closed_count == 0 {
+        if starts[0].0 > 0 {
+            acc.drain(..starts[0].0);
+        }
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut cur_au_start = starts[0].0;
+    let mut cur_au_has_any = false;
+    let mut cur_au_has_vcl = false;
+    let mut cur_au_kf = false;
+    let mut consumed_up_to = 0usize;
+
+    for idx in 0..closed_count {
+        let (sc_pos, nal_start) = starts[idx];
+        let nal_end = starts.get(idx + 1).map_or(acc.len(), |&(next_sc, _)| next_sc);
+        if nal_start >= nal_end {
+            continue;
+        }
+        let (is_aud, is_param_or_sei, is_vcl, is_first_slice, is_kf_nal) = if is_hevc {
+            if nal_start + 1 >= nal_end {
+                continue;
+            }
+            let nt = (acc[nal_start] >> 1) & 0x3f;
+            let vcl = nt <= 31;
+            let first_slice = vcl && nal_start + 2 < nal_end && (acc[nal_start + 2] & 0x80) != 0;
+            (
+                nt == 35,
+                matches!(nt, 32..=34 | 39),
+                vcl,
+                first_slice,
+                nt == 19 || nt == 20,
+            )
+        } else {
+            let nt = acc[nal_start] & 0x1f;
+            let vcl = matches!(nt, 1..=5);
+            let first_slice = vcl && nal_start + 1 < nal_end && (acc[nal_start + 1] & 0x80) != 0;
+            (
+                nt == 9,
+                matches!(nt, 6..=8),
+                vcl,
+                first_slice,
+                nt == 5 || nt == 7,
+            )
+        };
+
+        let starts_new_au =
+            cur_au_has_any && (is_aud || (cur_au_has_vcl && (is_param_or_sei || is_first_slice)));
+        if starts_new_au {
+            if cur_au_has_vcl && cur_au_start < sc_pos {
+                out.push((acc[cur_au_start..sc_pos].to_vec(), cur_au_kf));
+            }
+            consumed_up_to = sc_pos;
+            cur_au_start = sc_pos;
+            cur_au_has_any = false;
+            cur_au_has_vcl = false;
+            cur_au_kf = false;
+        }
+
+        if !cur_au_has_any {
+            cur_au_start = sc_pos;
+            cur_au_has_any = true;
+        }
+        if is_vcl {
+            cur_au_has_vcl = true;
+        }
+        if is_kf_nal {
+            cur_au_kf = true;
+        }
+    }
+
+    if (flush_vcl_tail || eof) && cur_au_has_any {
+        if cur_au_has_vcl && cur_au_start < acc.len() {
+            out.push((acc[cur_au_start..].to_vec(), cur_au_kf));
+            consumed_up_to = acc.len();
+        } else if eof {
+            consumed_up_to = acc.len();
+        }
+    }
+
+    if consumed_up_to > 0 {
+        acc.drain(..consumed_up_to);
+    } else if starts[0].0 > 0 {
+        acc.drain(..starts[0].0);
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_annex_b_aus(raw: &[u8], is_hevc: bool) -> Vec<(Vec<u8>, bool)> {
+    let mut buf = raw.to_vec();
+    drain_annex_b_aus_from_buf(&mut buf, is_hevc, true, true)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hw {
+    use super::LinuxFfmpegCodec;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    const OUTPUT_QUEUE_CAP: usize = 4;
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+    const BITRATE_REINIT_DEBOUNCE: Duration = Duration::from_secs(1);
+
+    struct LinuxEncoderProbeResult {
+        h264_codec: Option<LinuxFfmpegCodec>,
+        hevc_codec: Option<LinuxFfmpegCodec>,
+    }
+
+    fn probe_single_codec(codec: LinuxFfmpegCodec) -> Result<bool, std::io::Error> {
+        if matches!(
+            codec,
+            LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+        ) && !std::path::Path::new("/dev/dri/renderD128").exists()
+        {
+            return Ok(false);
+        }
+        let args = super::build_linux_ffmpeg_args(codec, 64, 64, 30, 500_000);
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let stdout_handle = child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut nv12 = vec![0x80u8; 64 * 64 * 3 / 2];
+            nv12[..64 * 64].fill(0x10);
+            let _ = stdin.write_all(&nv12);
+        }
+
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let exited_ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+
+        let out_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !exited_ok || out_bytes.is_empty() {
+            return Ok(false);
+        }
+        Ok(!super::parse_annex_b_aus(&out_bytes, codec.is_hevc()).is_empty())
+    }
+
+    fn probe_linux_ffmpeg_encoders() -> &'static LinuxEncoderProbeResult {
+        static PROBE: OnceLock<LinuxEncoderProbeResult> = OnceLock::new();
+        PROBE.get_or_init(|| {
+            let mut h264_codec = None;
+            let mut ffmpeg_missing = false;
+            for cand in [
+                LinuxFfmpegCodec::H264Nvenc,
+                LinuxFfmpegCodec::H264Vaapi,
+                LinuxFfmpegCodec::H264Qsv,
+                LinuxFfmpegCodec::Libx264,
+            ] {
+                match probe_single_codec(cand) {
+                    Ok(true) => {
+                        h264_codec = Some(cand);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        ffmpeg_missing = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let mut hevc_codec = None;
+            if !ffmpeg_missing {
+                for cand in [
+                    LinuxFfmpegCodec::HevcNvenc,
+                    LinuxFfmpegCodec::HevcVaapi,
+                    LinuxFfmpegCodec::HevcQsv,
+                ] {
+                    match probe_single_codec(cand) {
+                        Ok(true) => {
+                            hevc_codec = Some(cand);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            kuku_proto::record_diag(
+                if h264_codec.is_some() {
+                    kuku_proto::DiagLevel::Info
+                } else {
+                    kuku_proto::DiagLevel::Warn
+                },
+                "video.encoder",
+                &format!(
+                    "Linux ffmpeg probe finished: h264={:?} hevc={:?} (ffmpeg_missing={ffmpeg_missing})",
+                    h264_codec.map(LinuxFfmpegCodec::ffmpeg_name),
+                    hevc_codec.map(LinuxFfmpegCodec::ffmpeg_name),
+                ),
+            );
+
+            LinuxEncoderProbeResult {
+                h264_codec,
+                hevc_codec,
+            }
+        })
+    }
+
+    struct OutputQueueState {
+        queue: VecDeque<(Vec<u8>, bool, u32, u32)>,
+        eof: bool,
+    }
+
+    fn push_au_bounded(
+        shared: &Arc<(Mutex<OutputQueueState>, Condvar)>,
+        au: Vec<u8>,
+        is_kf: bool,
+        width: u32,
+        height: u32,
+    ) {
+        if au.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = shared.0.lock() {
+            if is_kf {
+                // Keep keyframes cleanly and drop stale queued P-frames ahead of a fresh IDR.
+                st.queue.retain(|(_, k, _, _)| *k);
+            }
+            while st.queue.len() >= OUTPUT_QUEUE_CAP {
+                if let Some(pos) = st.queue.iter().position(|(_, k, _, _)| !*k) {
+                    st.queue.remove(pos);
+                } else {
+                    st.queue.pop_front();
+                }
+            }
+            st.queue.push_back((au, is_kf, width, height));
+            shared.1.notify_all();
+        }
+    }
+
+    fn linux_fd_has_pending_read(stdout: &ChildStdout, timeout_ms: i32) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single-element stack `pollfd` referencing an open `ChildStdout` fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    fn spawn_ffmpeg_child(
+        codec: LinuxFfmpegCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        shared: &Arc<(Mutex<OutputQueueState>, Condvar)>,
+    ) -> Result<(Child, ChildStdin, JoinHandle<()>), String> {
+        let args = super::build_linux_ffmpeg_args(codec, width, height, fps, bitrate_bps);
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", codec.ffmpeg_name()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg stdin pipe unavailable".to_owned())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout pipe unavailable".to_owned())?;
+
+        if let Ok(mut st) = shared.0.lock() {
+            st.eof = false;
+        }
+
+        let shared_rx = Arc::clone(shared);
+        let is_hevc = codec.is_hevc();
+        let reader_thread = std::thread::Builder::new()
+            .name("kuku-ffmpeg-rx".into())
+            .spawn(move || {
+                let mut buf = [0u8; 64 * 1024];
+                let mut acc = Vec::with_capacity(128 * 1024);
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => {
+                            for (au, is_kf) in
+                                super::drain_annex_b_aus_from_buf(&mut acc, is_hevc, true, true)
+                            {
+                                push_au_bounded(&shared_rx, au, is_kf, width, height);
+                            }
+                            if let Ok(mut st) = shared_rx.0.lock() {
+                                st.eof = true;
+                                shared_rx.1.notify_all();
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            acc.extend_from_slice(&buf[..n]);
+                            for (au, is_kf) in
+                                super::drain_annex_b_aus_from_buf(&mut acc, is_hevc, false, false)
+                            {
+                                push_au_bounded(&shared_rx, au, is_kf, width, height);
+                            }
+                            if !acc.is_empty() && !linux_fd_has_pending_read(&stdout, 1) {
+                                for (au, is_kf) in super::drain_annex_b_aus_from_buf(
+                                    &mut acc, is_hevc, true, false,
+                                ) {
+                                    push_au_bounded(&shared_rx, au, is_kf, width, height);
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if let Ok(mut st) = shared_rx.0.lock() {
+                                st.eof = true;
+                                shared_rx.1.notify_all();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn ffmpeg reader thread: {e}"))?;
+
+        Ok((child, stdin, reader_thread))
+    }
+
+    pub struct VideoToolboxH264Encoder {
+        codec: LinuxFfmpegCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        applied_bitrate_bps: u32,
+        child: Option<Child>,
+        stdin: Option<ChildStdin>,
+        reader_thread: Option<JoinHandle<()>>,
+        shared: Arc<(Mutex<OutputQueueState>, Condvar)>,
+        nv12_scratch: Vec<u8>,
+        frames_sent: u64,
+        empty_streak: u8,
+        last_restarted_at: Instant,
+    }
+
+    impl Drop for VideoToolboxH264Encoder {
+        fn drop(&mut self) {
+            self.shutdown_child(true);
+        }
+    }
+
+    impl VideoToolboxH264Encoder {
+        pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, false, None)
+        }
+
+        pub fn new_with_codec(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            prefer_hevc: bool,
+        ) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, None)
+        }
+
+        pub fn new_with_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            prefer_hevc: bool,
+            _explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            let probe = probe_linux_ffmpeg_encoders();
+            let codec = if prefer_hevc {
+                probe.hevc_codec.or(probe.h264_codec)
+            } else {
+                probe.h264_codec
+            }
+            .ok_or_else(|| "No working ffmpeg H.264/HEVC encoder found on Linux".to_owned())?;
+
+            let even_w = (width & !1).clamp(16, 4096);
+            let even_h = (height & !1).clamp(16, 4096);
+            let eff_fps = fps.clamp(5, 144);
+            let eff_bps = bitrate_bps.clamp(150_000, 60_000_000);
+            let shared = Arc::new((
+                Mutex::new(OutputQueueState {
+                    queue: VecDeque::with_capacity(OUTPUT_QUEUE_CAP),
+                    eof: false,
+                }),
+                Condvar::new(),
+            ));
+            let (child, stdin, reader_thread) =
+                spawn_ffmpeg_child(codec, even_w, even_h, eff_fps, eff_bps, &shared)?;
+            let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
+
+            Ok(Self {
+                codec,
+                width: even_w,
+                height: even_h,
+                fps: eff_fps,
+                bitrate_bps: eff_bps,
+                applied_bitrate_bps: eff_bps,
+                child: Some(child),
+                stdin: Some(stdin),
+                reader_thread: Some(reader_thread),
+                shared,
+                nv12_scratch: vec![0u8; nv12_len],
+                frames_sent: 0,
+                empty_streak: 0,
+                last_restarted_at: Instant::now(),
+            })
+        }
+
+        pub fn supports_hevc() -> bool {
+            probe_linux_ffmpeg_encoders().hevc_codec.is_some()
+        }
+
+        pub fn is_hevc(&self) -> bool {
+            self.codec.is_hevc()
+        }
+
+        pub fn is_hardware_accelerated(&self) -> bool {
+            self.codec.is_hardware_accelerated()
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        pub fn bitrate_bps(&self) -> u32 {
+            self.bitrate_bps
+        }
+
+        pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+            self.bitrate_bps = bitrate_bps.clamp(150_000, 60_000_000);
+        }
+
+        pub fn set_fps(&mut self, fps: u32) {
+            self.fps = fps.clamp(5, 144);
+        }
+
+        pub fn set_quality_bounds(&mut self, _qp_min: u8, _qp_max: u8) {}
+
+        pub fn encode_iosurface(
+            &mut self,
+            _surface_id: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("IOSurface zero-copy encode is macOS-only".into())
+        }
+
+        pub fn encode_iosurface_scaled(
+            &mut self,
+            _surface_id: u32,
+            _max_short_edge_px: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("IOSurface zero-copy encode is macOS-only".into())
+        }
+
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            self.shared
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut st| st.queue.pop_front())
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            if let Some(au) = self.take_pending_output() {
+                self.empty_streak = 0;
+                return Ok(Some(au));
+            }
+            let eof = self
+                .shared
+                .0
+                .lock()
+                .map(|st| st.eof && st.queue.is_empty())
+                .unwrap_or(false);
+            if eof && self.frames_sent > 0 {
+                return Err("ffmpeg encoder child exited unexpectedly".into());
+            }
+            Ok(None)
+        }
+
+        pub fn encode_rgba(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            self.encode_rgba_scaled(rgba, src_w, src_h, 0, force_keyframe)
+        }
+
+        pub fn encode_rgba_scaled(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            max_short_edge_px: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let sw = src_w as usize;
+            let sh = src_h as usize;
+            if !(2..=32_768).contains(&sw) || !(2..=32_768).contains(&sh) {
+                return Err("RGBA source dimensions out of supported 2..=32768 range".into());
+            }
+            let needed = sw
+                .checked_mul(4)
+                .and_then(|st| st.checked_mul(sh))
+                .ok_or_else(|| "RGBA source buffer size overflow".to_owned())?;
+            if rgba.len() < needed {
+                return Err("RGBA frame shorter than expected dimensions".into());
+            }
+
+            let (dst_w, dst_h) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let bitrate_changed_significantly = (u64::from(
+                self.bitrate_bps.abs_diff(self.applied_bitrate_bps),
+            ) * 100)
+                >= u64::from(self.applied_bitrate_bps.max(1)) * 35
+                && self.last_restarted_at.elapsed() >= BITRATE_REINIT_DEBOUNCE;
+            let child_eof = self
+                .shared
+                .0
+                .lock()
+                .map(|st| st.eof)
+                .unwrap_or(self.stdin.is_none());
+
+            if dst_w != self.width
+                || dst_h != self.height
+                || (force_keyframe && self.frames_sent > 0)
+                || bitrate_changed_significantly
+                || self.stdin.is_none()
+                || child_eof
+            {
+                self.restart_child(dst_w, dst_h, force_keyframe || dst_w != self.width || dst_h != self.height)?;
+            }
+
+            let nv12_len = (dst_w as usize) * (dst_h as usize) * 3 / 2;
+            if self.nv12_scratch.len() != nv12_len {
+                self.nv12_scratch.resize(nv12_len, 0);
+            }
+            super::rgba_to_nv12_scaled_into_slice(
+                rgba,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                &mut self.nv12_scratch,
+            )?;
+
+            let write_res = match self.stdin.as_mut() {
+                Some(stdin) => stdin.write_all(&self.nv12_scratch),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "ffmpeg stdin closed",
+                )),
+            };
+            if write_res.is_err() {
+                self.restart_child(dst_w, dst_h, true)?;
+                let stdin = self
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| "ffmpeg stdin closed after restart".to_owned())?;
+                stdin
+                    .write_all(&self.nv12_scratch)
+                    .map_err(|e| format!("ffmpeg stdin write failed after restart: {e}"))?;
+            }
+
+            let expect_idr = self.frames_sent == 0 || force_keyframe;
+            self.frames_sent = self.frames_sent.saturating_add(1);
+            let wait_budget = if expect_idr {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(15)
+            };
+
+            let deadline = Instant::now() + wait_budget;
+            let mut guard = self
+                .shared
+                .0
+                .lock()
+                .map_err(|_| "ffmpeg output queue lock poisoned".to_owned())?;
+            loop {
+                if let Some(au) = guard.queue.pop_front() {
+                    self.empty_streak = 0;
+                    return Ok(au);
+                }
+                if guard.eof {
+                    return Err("ffmpeg encoder closed output before producing frame".into());
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = self
+                    .shared
+                    .1
+                    .wait_timeout(guard, rem)
+                    .map_err(|_| "ffmpeg output condvar poisoned".to_owned())?;
+                guard = next_guard;
+                if let Some(au) = guard.queue.pop_front() {
+                    self.empty_streak = 0;
+                    return Ok(au);
+                }
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            drop(guard);
+
+            self.empty_streak = self.empty_streak.saturating_add(1);
+            if self.empty_streak >= 24 {
+                return Err("Linux ffmpeg encoder produced 24 consecutive empty polls".into());
+            }
+            Ok((Vec::new(), false, self.width, self.height))
+        }
+
+        fn shutdown_child(&mut self, clear_queue: bool) {
+            drop(self.stdin.take());
+            if let Some(mut child) = self.child.take() {
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
+            if let Some(h) = self.reader_thread.take() {
+                let _ = h.join();
+            }
+            if clear_queue && let Ok(mut st) = self.shared.0.lock() {
+                st.queue.clear();
+            }
+        }
+
+        fn restart_child(
+            &mut self,
+            width: u32,
+            height: u32,
+            clear_queue: bool,
+        ) -> Result<(), String> {
+            self.shutdown_child(clear_queue);
+            let (child, stdin, reader_thread) = spawn_ffmpeg_child(
+                self.codec,
+                width,
+                height,
+                self.fps,
+                self.bitrate_bps,
+                &self.shared,
+            )?;
+            self.width = width;
+            self.height = height;
+            self.applied_bitrate_bps = self.bitrate_bps;
+            self.child = Some(child);
+            self.stdin = Some(stdin);
+            self.reader_thread = Some(reader_thread);
+            self.frames_sent = 0;
+            self.empty_streak = 0;
+            self.last_restarted_at = Instant::now();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux"
+)))]
 mod stub_vt {
     pub struct VideoToolboxH264Encoder;
 
@@ -5355,7 +6489,14 @@ mod stub_vt {
 pub use macos_vt::VideoToolboxH264Encoder;
 #[cfg(target_os = "windows")]
 pub use win_mf::VideoToolboxH264Encoder;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub use linux_hw::VideoToolboxH264Encoder;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux"
+)))]
 pub use stub_vt::VideoToolboxH264Encoder;
 
 #[cfg(test)]
@@ -5905,6 +7046,120 @@ mod cross_platform_h264_tests {
         assert_eq!((rw, rh), (2560, 1440));
         assert!(retry);
         assert!(reinit);
+    }
+
+    #[test]
+    fn linux_annex_b_splits_aud_and_frame_boundaries_and_detects_keyframes() {
+        // 1) H.264 stream with AUD (NAL 9) + SPS (NAL 7) + PPS (NAL 8) + IDR (NAL 5),
+        //    followed by a 3-byte start-code AUD + P-frame (NAL 1), and a multi-slice IDR without AUD.
+        let mut h264_stream = Vec::new();
+        h264_stream.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0]); // AUD
+        h264_stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e]); // SPS
+        h264_stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]); // PPS
+        h264_stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]); // IDR (first_mb=0)
+        h264_stream.extend_from_slice(&[0, 0, 1, 0x09, 0x30]); // 3-byte AUD
+        h264_stream.extend_from_slice(&[0, 0, 1, 0x41, 0x9a, 0x55]); // P-slice (first_mb=0)
+
+        let aus = parse_annex_b_aus(&h264_stream, false);
+        assert_eq!(aus.len(), 2);
+        assert!(aus[0].1, "first H.264 AU with SPS+IDR must be a keyframe");
+        assert!(!aus[1].1, "second H.264 AU with P-slice must not be a keyframe");
+        assert!(annex_b_au_has_keyframe(&aus[0].0, false));
+        assert!(!annex_b_au_has_keyframe(&aus[1].0, false));
+
+        // Frame-boundary split without AUDs, coalescing multi-slice IDR (`first_mb > 0` -> 0x02)
+        let mut no_aud_stream = Vec::new();
+        no_aud_stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e]); // SPS
+        no_aud_stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x11]); // IDR slice 0
+        no_aud_stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x02, 0x22]); // IDR slice 1 (continuation)
+        no_aud_stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x33]); // P frame 1
+        no_aud_stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x44]); // P frame 2
+        let no_aud_aus = parse_annex_b_aus(&no_aud_stream, false);
+        assert_eq!(no_aud_aus.len(), 3);
+        assert!(no_aud_aus[0].1);
+        assert!(!no_aud_aus[1].1);
+        assert!(!no_aud_aus[2].1);
+
+        // 2) HEVC stream with AUD (NAL 35 = 0x46), IDR_W_RADL (NAL 19 = 0x26), IDR_N_LP (NAL 20 = 0x28),
+        //    and TRAIL_R P-frame (NAL 1 = 0x02).
+        let mut hevc_stream = Vec::new();
+        hevc_stream.extend_from_slice(&[0, 0, 0, 1, 0x46, 0x01, 0x10]); // HEVC AUD (35)
+        hevc_stream.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x00]); // IDR_W_RADL (19)
+        hevc_stream.extend_from_slice(&[0, 0, 0, 1, 0x46, 0x01, 0x10]); // HEVC AUD (35)
+        hevc_stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x11]); // TRAIL_R (1)
+        hevc_stream.extend_from_slice(&[0, 0, 1, 0x46, 0x01, 0x10]); // HEVC AUD (35)
+        hevc_stream.extend_from_slice(&[0, 0, 1, 0x28, 0x01, 0xaf, 0x22]); // IDR_N_LP (20)
+
+        let hevc_aus = parse_annex_b_aus(&hevc_stream, true);
+        assert_eq!(hevc_aus.len(), 3);
+        assert!(hevc_aus[0].1, "HEVC NAL 19 must be detected as keyframe");
+        assert!(!hevc_aus[1].1, "HEVC NAL 1 must not be a keyframe");
+        assert!(hevc_aus[2].1, "HEVC NAL 20 must be detected as keyframe");
+
+        // 3) Streaming buffer must retain parameter-set-only prefix until VCL arrives
+        let mut partial_buf = vec![0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e];
+        assert!(drain_annex_b_aus_from_buf(&mut partial_buf, false, true, false).is_empty());
+        assert!(!partial_buf.is_empty());
+        partial_buf.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        let completed = drain_annex_b_aus_from_buf(&mut partial_buf, false, true, false);
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].1);
+        assert!(partial_buf.is_empty());
+    }
+
+    #[test]
+    fn linux_ffmpeg_cli_args_enforce_low_latency_and_aud() {
+        let nvenc = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Nvenc, 1920, 1080, 60, 8_000_000);
+        for req in [
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-tune",
+            "ull",
+            "-rc",
+            "cbr",
+            "-zerolatency",
+            "1",
+            "-bf",
+            "0",
+            "-forced-idr",
+            "1",
+            "-aud",
+            "1",
+            "h264",
+        ] {
+            assert!(nvenc.iter().any(|a| a == req), "missing {req} in {nvenc:?}");
+        }
+
+        let hevc_nvenc =
+            build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcNvenc, 2560, 1440, 120, 12_000_000);
+        assert!(hevc_nvenc.iter().any(|a| a == "hevc_nvenc"));
+        assert!(hevc_nvenc.iter().any(|a| a == "hevc"));
+
+        let vaapi = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Vaapi, 1920, 1080, 60, 6_000_000);
+        assert!(vaapi.iter().any(|a| a == "/dev/dri/renderD128"));
+        assert!(vaapi.iter().any(|a| a == "format=nv12,hwupload"));
+        assert!(vaapi.iter().any(|a| a == "h264_vaapi"));
+
+        let hevc_vaapi =
+            build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcVaapi, 1920, 1080, 60, 6_000_000);
+        assert!(hevc_vaapi.iter().any(|a| a == "hevc_vaapi"));
+        assert!(hevc_vaapi.iter().any(|a| a == "hevc"));
+
+        let qsv = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Qsv, 1280, 720, 60, 4_000_000);
+        assert!(qsv.iter().any(|a| a == "h264_qsv"));
+        assert!(qsv.iter().any(|a| a == "-look_ahead"));
+
+        let hevc_qsv =
+            build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcQsv, 1280, 720, 60, 4_000_000);
+        assert!(hevc_qsv.iter().any(|a| a == "hevc_qsv"));
+        assert!(hevc_qsv.iter().any(|a| a == "hevc"));
+
+        let x264 = build_linux_ffmpeg_args(LinuxFfmpegCodec::Libx264, 1280, 720, 30, 3_000_000);
+        assert!(x264.iter().any(|a| a == "libx264"));
+        assert!(x264.iter().any(|a| a == "ultrafast"));
+        assert!(x264.iter().any(|a| a == "zerolatency"));
+        assert!(x264.iter().any(|a| a.contains("aud=1")));
     }
 }
 

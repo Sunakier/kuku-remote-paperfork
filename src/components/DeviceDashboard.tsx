@@ -1,6 +1,6 @@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Pencil, Power, RefreshCw, Search, SearchX, Webhook, X } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -12,6 +12,12 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empt
 import { Input } from "@/components/ui/input";
 import { useEffect, useMemo, useState } from "react";
 import { copyTextSafe, triggerHapticSafe } from "../api/remote";
+import {
+  dedupeBookmarks,
+  extractBookmarkPeerCode,
+  formatBookmarkAddressLabel,
+  supportsCaptureExcludedPrivacyBlackout,
+} from "../types/remote";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -35,16 +41,18 @@ import { isHostOnLan, resolveHostTransportSummary } from "../utils/lanTransport"
 import { DeviceGlyph } from "./DeviceGlyph";
 import {
   deviceMarker,
-  isBrowserMarker,
-  isHandheldMarker,
   markerCaption,
   markerForDevice,
 } from "../utils/deviceMarker";
-import { dispatchWakeOnLanWithFeedback, parseAndNormalizeWolMacInput } from "./BentoDeviceWorkbench";
+import { dispatchWakeOnLanWithFeedback } from "./BentoDeviceWorkbench";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
 } from "../utils/devicePowerWebhook";
+import {
+  canShowWakeButtonForCloudNode,
+  isNodeWolConfigured,
+} from "../utils/wolVisibility";
 import { PowerWebhookModal } from "./PowerWebhookModal";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
@@ -101,6 +109,7 @@ interface DeviceDashboardProps {
   ) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
   onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
+  onConnectPeerId?: (peerCode: string, savedPin?: string | null) => void;
   onPromptPasswordConnect?: (params: {
     label: string;
     meshNode?: MeshNodeSummary;
@@ -276,6 +285,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onSelectConnectedTarget,
     onConnectCloudNode,
     onConnectAddr,
+    onConnectPeerId,
     onPromptPasswordConnect,
     onControlTarget,
     onRefreshHostTargets,
@@ -306,13 +316,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
-  const [wolModalNode, setWolModalNode] = useState<{
-    deviceId: string;
-    displayName: string;
-    broadcastAddrs: string[];
-  } | null>(null);
-  const [wolMacInput, setWolMacInput] = useState("");
-  const [wolMacError, setWolMacError] = useState<string | null>(null);
   const [webhookModalTarget, setWebhookModalTarget] = useState<{
     deviceId: string;
     displayName: string;
@@ -419,34 +422,18 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
 
   const canWakeCloudNode = (node: MeshNodeSummary): boolean => {
-    if (node.online) return false;
     const marker = markerForDevice({ kind: "cloud", node });
-    return (
-      node.node_kind !== "kuku_vm_instance" &&
-      !isHandheldMarker(marker) &&
-      !isBrowserMarker(marker)
-    );
-  };
-
-  const openCustomWolDialogForNode = (node: MeshNodeSummary, displayName: string) => {
-    setWolMacInput((node.wol_macs ?? []).join(", "));
-    setWolMacError(null);
-    setWolModalNode({
-      deviceId: node.device_id,
-      displayName,
-      broadcastAddrs: node.wol_broadcast_addrs ?? [],
+    return canShowWakeButtonForCloudNode(node, marker, {
+      hasActiveWebhook: hasActiveDevicePowerWebhook(node.device_id),
     });
   };
 
-  const triggerWolForNode = async (
-    node: MeshNodeSummary,
-    displayName: string,
-    customMacs?: string[]
-  ) => {
+  const triggerWolForNode = async (node: MeshNodeSummary) => {
     if (wakingDeviceId) return;
-    const macsToSend = customMacs?.length ? customMacs : (node.wol_macs ?? []);
-    if (macsToSend.length === 0 && !hasActiveDevicePowerWebhook(node.device_id)) {
-      openCustomWolDialogForNode(node, displayName);
+    const configuredMacs = isNodeWolConfigured(node) ? node.wol_macs ?? [] : [];
+    const configuredBcasts = isNodeWolConfigured(node) ? node.wol_broadcast_addrs ?? [] : [];
+    if (configuredMacs.length === 0 && !hasActiveDevicePowerWebhook(node.device_id)) {
+      onShowToast?.(t("hostWol.hostNotConfiguredToast"));
       return;
     }
     setWakingDeviceId(node.device_id);
@@ -454,58 +441,23 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       await dispatchWakeOnLanWithFeedback({
         t,
         deviceId: node.device_id,
-        macs: macsToSend,
-        broadcastAddrs: node.wol_broadcast_addrs ?? [],
+        macs: configuredMacs,
+        broadcastAddrs: configuredBcasts,
         onShowToast: (msg) => onShowToast?.(msg),
         onWakeSuccess,
       });
-      setWolModalNode(null);
     } catch (e) {
-      const msg = String(e ?? "");
-      if (/wol_macs_required|missing_mac|no_wol_mac/i.test(msg)) {
-        openCustomWolDialogForNode(node, displayName);
-      } else {
-        onShowToast?.(localizeRemoteError(e, t));
-      }
+      onShowToast?.(localizeRemoteError(e, t));
     } finally {
       setWakingDeviceId(null);
     }
-  };
-
-  const handleSubmitCustomWolModal = () => {
-    if (!wolModalNode || wakingDeviceId) return;
-    const { valid, invalid } = parseAndNormalizeWolMacInput(wolMacInput);
-    if (invalid.length > 0 || valid.length === 0) {
-      setWolMacError(t("bento.wolInvalidMacHint"));
-      return;
-    }
-    setWolMacError(null);
-    void triggerWolForNode(
-      {
-        device_id: wolModalNode.deviceId,
-        user_id: "",
-        display_name: wolModalNode.displayName,
-        os_platform: "",
-        node_kind: "unknown",
-        online: false,
-        krp_port: 0,
-        lan_addrs: [],
-        wol_macs: valid,
-        wol_broadcast_addrs: wolModalNode.broadcastAddrs,
-        requires_pin: false,
-        targets: [],
-        last_seen_ms: 0,
-      },
-      wolModalNode.displayName,
-      valid
-    );
   };
 
   const classifyBucket = (
     targets: RemoteTargetSummary[],
     osPlatform: string,
     nodeKind?: string | null,
-    wolMacs?: string[]
+    wolReady?: boolean
   ): HostBucket => {
     if (isDesktopHostNode(targets, nodeKind)) return "desktop";
     if (
@@ -531,7 +483,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     ) {
       return "desktop";
     }
-    if (isDesktopPeerPlatform(osPlatform) || (wolMacs && wolMacs.length > 0)) {
+    if (isDesktopPeerPlatform(osPlatform) || wolReady) {
       return "desktop";
     }
     if (isVmHostNode(targets, osPlatform, nodeKind)) return "vm";
@@ -553,12 +505,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           (n.krp_port > 0 ||
             isDesktopHostNode(n.targets, n.node_kind) ||
             isDesktopPeerPlatform(n.os_platform) ||
-            Boolean(n.wol_macs && n.wol_macs.length > 0))
+            isNodeWolConfigured(n))
       )
       .map((node) => ({
         kind: "cloud" as const,
         node,
-        bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, node.wol_macs),
+        bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, isNodeWolConfigured(node)),
       })),
   ];
 
@@ -574,9 +526,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       !cloudNodeIds.has(p.beacon.host_id) &&
       !hiddenKeySet.has(p.beacon.host_id)
   );
-  const unconnectedBookmarks = bookmarks.filter(
-    (bm) => (!selfDeviceId || bm.host_id !== selfDeviceId) && !connectedIds.has(bm.host_id)
-  );
+  const unconnectedBookmarks = dedupeBookmarks(bookmarks)
+    .filter(
+      (bm) =>
+        (!selfDeviceId || bm.host_id !== selfDeviceId) &&
+        !connectedIds.has(bm.host_id) &&
+        !cloudNodeIds.has(bm.host_id)
+    )
+    .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
 
   const totalVms = vmHostEntries.reduce(
     (acc, e) => acc + (e.kind === "connected" ? e.host.targets.length : e.node.targets.length),
@@ -634,7 +591,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     for (const bm of unconnectedBookmarks) {
       if (!seen.has(bm.host_id)) {
         seen.add(bm.host_id);
-        list.push({ id: bm.host_id, name: bm.host_name, subtitle: bm.addr });
+        list.push({
+          id: bm.host_id,
+          name: bm.host_name,
+          subtitle: formatBookmarkAddressLabel(bm),
+        });
       }
     }
     return list;
@@ -648,6 +609,29 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     effectiveFilter === "all" || effectiveFilter === "phone" || isCustomGroupFilter;
   const showHistorySection =
     effectiveFilter === "all" || effectiveFilter === "history" || isCustomGroupFilter;
+
+  const connectSavedBookmark = (bm: SavedHostBookmark, displayBmName: string) => {
+    const peerCode = extractBookmarkPeerCode(bm);
+    if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
+      if (onConnectPeerId) {
+        onConnectPeerId(peerCode, bm.security_pin);
+        return;
+      }
+      onConnectAddr(displayBmName, `peer:${peerCode}`, false, bm.security_pin);
+      return;
+    }
+    onConnectAddr(displayBmName, bm.addr, false, bm.security_pin);
+  };
+
+  const filteredUnconnectedBookmarks = unconnectedBookmarks.filter(
+    (bm) =>
+      matchesGroupFilter(bm.host_id) &&
+      (matchesQuery(resolveDisplayName(bm.host_id, bm.host_name)) ||
+        matchesQuery(bm.host_name) ||
+        matchesQuery(bm.addr) ||
+        matchesQuery(bm.peer_code ?? "") ||
+        matchesQuery(formatBookmarkAddressLabel(bm)))
+  );
 
   const mobileFilters = isMobile ? [
     { id: "all", name: t("mobile.filterAll"), count: totalDevices },
@@ -1415,32 +1399,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <span className="kr-show-mobile truncate text-xs text-muted-foreground">{markerCaption(markerForDevice(entry), n.os_platform)}</span>
                           </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                          {canWakeCloudNode(n) && (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="kr-show-mobile h-7 gap-1 px-2 text-xs"
-                              disabled={wakingDeviceId === n.device_id}
-                              aria-label={t("bento.wolWakeBtn")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                triggerHapticSafe("light");
-                                void triggerWolForNode(n, displayNodeName);
-                              }}
-                            >
-                              {wakingDeviceId === n.device_id ? (
-                                <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Power className="size-3.5" aria-hidden="true" />
-                              )}
-                              <span>
-                                {wakingDeviceId === n.device_id
-                                  ? t("bento.wolWakingBtn")
-                                  : t("bento.wolWakeShortBtn")}
-                              </span>
-                            </Button>
-                          )}
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
@@ -1473,7 +1431,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             size="sm"
                             className="kr-btn primary"
                             disabled={wakingDeviceId === n.device_id}
-                            onClick={() => void triggerWolForNode(n, displayNodeName)}
+                            onClick={() => void triggerWolForNode(n)}
                           >
                             {wakingDeviceId === n.device_id ? (
                               <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />
@@ -1544,7 +1502,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   if (entry.kind === "connected") {
                     const tg = entry.host.targets[0];
                     const isActive = activeHostId === entry.host.host_id && activeTargetId === tg?.id;
-                    const canBlackout = tg?.capabilities.android?.supports_amoled_blackout_keepawake ?? false;
+                    const canBlackout = supportsCaptureExcludedPrivacyBlackout(tg, entry.host);
                     const phoneThumb = tg ? thumbnails[`${entry.host.host_id}:${tg.id}`] : undefined;
 
                     const connPhoneRowKey = `conn:${entry.host.host_id}`;
@@ -1822,19 +1780,23 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   );
                 })}
 
-            {showHistorySection &&
-              unconnectedBookmarks
-                .filter(
-                  (bm) =>
-                    matchesGroupFilter(bm.host_id) &&
-                    (matchesQuery(resolveDisplayName(bm.host_id, bm.host_name)) ||
-                      matchesQuery(bm.host_name) ||
-                      matchesQuery(bm.addr))
-                )
-                .map((bm) => {
-                  const bmRowKey = `bm:${bm.host_id}`;
-                  const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
-                  return (
+          </div>
+        )}
+
+        {/* Section 3: Recent / Saved Bookmarks (including Peer-ID connections) */}
+        {showHistorySection && filteredUnconnectedBookmarks.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 2px 0" }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
+                {t("hosts.recentSavedTitle")} ({filteredUnconnectedBookmarks.length})
+              </span>
+            </div>
+            <div className="kr-phone-grid">
+              {filteredUnconnectedBookmarks.map((bm) => {
+                const bmRowKey = `bm:${bm.host_id}`;
+                const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
+                const addrLabel = formatBookmarkAddressLabel(bm);
+                return (
                   <SwipeableDeviceRow
                     key={bm.host_id}
                     rowKey={bmRowKey}
@@ -1845,7 +1807,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "bookmark", bookmark: bm })}
                     onDelete={() => openManageSheet({ kind: "bookmark", bookmark: bm }, true)}
-                    onTap={() => onConnectAddr(displayBmName, bm.addr, false, bm.security_pin)}
+                    onTap={() => connectSavedBookmark(bm, displayBmName)}
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
@@ -1873,12 +1835,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </Button>
                         </div>
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{bm.addr}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {addrLabel}{bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
+                      </div>
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                         <Button variant="outline" size="sm"
                           className="kr-btn"
                           disabled={connecting}
-                          onClick={() => onConnectAddr(displayBmName, bm.addr, false, bm.security_pin)}
+                          onClick={() => connectSavedBookmark(bm, displayBmName)}
                         >
                           {t("hosts.connectBtn")}
                         </Button>
@@ -1886,8 +1850,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </div>
                   </div>
                   </SwipeableDeviceRow>
-                  );
-                })}
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -1967,7 +1932,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               ? d.node.os_platform
               : d.kind === "discovered"
               ? `${d.peer.addr} · ${d.peer.beacon.platform}`
-              : d.bookmark.addr;
+              : formatBookmarkAddressLabel(d.bookmark);
 
           const closeDetail = () => {
             setMobileDetail(null);
@@ -2040,67 +2005,41 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </section>
                   ) : (
                     <div className="grid grid-cols-1 gap-3">
-                      {d.kind === "cloud" && canWakeCloudNode(d.node) && (
+                      {d.kind === "cloud" && canWakeCloudNode(d.node) ? (
                         <div className="grid gap-2.5 rounded-lg border bg-muted/40 p-3">
-                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                            <span className="shrink-0">{t("bento.specMacAddr")}</span>
-                            <span className="min-w-0 truncate font-mono text-foreground">
-                              {(d.node.wol_macs?.length ?? 0) > 0
-                                ? d.node.wol_macs!.join(", ")
-                                : t("bento.specMacEmpty")}
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                            <Button
-                              type="button"
-                              variant="default"
-                              size="default"
-                              disabled={wakingDeviceId === d.node.device_id}
-                              onClick={() => void triggerWolForNode(d.node, displayTitle)}
-                            >
-                              {wakingDeviceId === d.node.device_id ? (
-                                <LoaderCircle className="animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Power aria-hidden="true" />
-                              )}
-                              {wakingDeviceId === d.node.device_id
-                                ? t("bento.wolWakingBtn")
-                                : t("bento.wolWakeBtn")}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="default"
-                              disabled={wakingDeviceId === d.node.device_id}
-                              onClick={() => openCustomWolDialogForNode(d.node, displayTitle)}
-                            >
-                              <Pencil aria-hidden="true" />
-                              {t("bento.wolCustomMacBtn")}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="default"
-                              className="sm:col-span-2"
-                              disabled={wakingDeviceId === d.node.device_id}
-                              onClick={() =>
-                                setWebhookModalTarget({
-                                  deviceId: d.node.device_id,
-                                  displayName: displayTitle,
-                                })
-                              }
-                            >
-                              <Webhook aria-hidden="true" />
-                              <span>{t("powerWebhook.entryBtn")}</span>
-                              {hasActiveDevicePowerWebhook(d.node.device_id) && (
-                                <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
-                                  {t("powerWebhook.enabledBadge")}
-                                </Badge>
-                              )}
-                            </Button>
-                          </div>
+                          {isNodeWolConfigured(d.node) && (
+                            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                              <span className="shrink-0">{t("bento.specMacAddr")}</span>
+                              <span className="min-w-0 truncate font-mono text-foreground">
+                                {d.node.wol_macs!.join(", ")}
+                              </span>
+                            </div>
+                          )}
+                          <Button
+                            type="button"
+                            variant="default"
+                            size="default"
+                            disabled={wakingDeviceId === d.node.device_id}
+                            onClick={() => void triggerWolForNode(d.node)}
+                          >
+                            {wakingDeviceId === d.node.device_id ? (
+                              <LoaderCircle className="animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Power aria-hidden="true" />
+                            )}
+                            {wakingDeviceId === d.node.device_id
+                              ? t("bento.wolWakingBtn")
+                              : t("bento.wolWakeBtn")}
+                          </Button>
                         </div>
-                      )}
+                      ) : d.kind === "cloud" && d.isDesktop && !d.node.online ? (
+                        <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+                          <span className="shrink-0">{t("bento.specMacAddr")}</span>
+                          <span className="min-w-0 text-right">
+                            {t("hostWol.unconfiguredReadonlyHint")}
+                          </span>
+                        </div>
+                      ) : null}
                       {canControl && (
                         <Button variant="default" size="default"
                           type="button"
@@ -2118,7 +2057,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             } else if (d.kind === "discovered") {
                               onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
                             } else {
-                              onConnectAddr(displayTitle, d.bookmark.addr, false, d.bookmark.security_pin);
+                              connectSavedBookmark(d.bookmark, displayTitle);
                             }
                           }}
                         >
@@ -2185,7 +2124,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 } else if (d.kind === "discovered") {
                                   onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
                                 } else if (d.kind === "bookmark") {
-                                  onPromptPasswordConnect({ label: displayTitle, addr: d.bookmark.addr });
+                                  const peerCode = extractBookmarkPeerCode(d.bookmark);
+                                  onPromptPasswordConnect({
+                                    label: displayTitle,
+                                    addr:
+                                      d.bookmark.addr ||
+                                      (peerCode ? `peer:${peerCode}` : ""),
+                                  });
                                 }
                               }}
                             >
@@ -2368,69 +2313,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </Dialog>
           );
         })()}
-
-        <Dialog
-          open={Boolean(wolModalNode)}
-          onOpenChange={(open) => {
-            if (!open && !wakingDeviceId) setWolModalNode(null);
-          }}
-        >
-          <DialogContent showCloseButton={false}>
-            <DialogHeader>
-              <DialogTitle>{t("bento.wolModalTitle")}</DialogTitle>
-              <DialogDescription>
-                {t("bento.wolModalDesc", { name: wolModalNode?.displayName ?? "" })}
-              </DialogDescription>
-            </DialogHeader>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSubmitCustomWolModal();
-              }}
-              className="grid gap-4"
-            >
-              <div className="grid gap-1.5">
-                <label htmlFor="ku-mobile-wol-mac-input" className="text-sm font-medium">
-                  {t("bento.wolMacInputLabel")}
-                </label>
-                <Input
-                  id="ku-mobile-wol-mac-input"
-                  autoFocus
-                  value={wolMacInput}
-                  placeholder={t("bento.wolMacInputPlaceholder")}
-                  onChange={(e) => {
-                    setWolMacInput(e.target.value);
-                    if (wolMacError) setWolMacError(null);
-                  }}
-                />
-                <p className="text-xs text-muted-foreground">{t("bento.wolMacInputHint")}</p>
-                {wolMacError && (
-                  <p className="text-xs text-destructive" role="alert">
-                    {wolMacError}
-                  </p>
-                )}
-              </div>
-              <DialogFooter>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={Boolean(wakingDeviceId)}
-                  onClick={() => setWolModalNode(null)}
-                >
-                  {t("bento.cancelBtn")}
-                </Button>
-                <Button type="submit" disabled={Boolean(wakingDeviceId)}>
-                  {wakingDeviceId ? (
-                    <LoaderCircle className="animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Power aria-hidden="true" />
-                  )}
-                  {wakingDeviceId ? t("bento.wolWakingBtn") : t("bento.wolSendNowBtn")}
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
 
         <DeviceGroupManagerModal
           open={groupModalOpen}

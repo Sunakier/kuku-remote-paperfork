@@ -84,6 +84,7 @@ pub enum LiteMsg {
     QrChallenge(Result<DesktopQrLoginChallengeView, String>),
     AppSsoChallenge(Result<AppSsoChallengeView, String>),
     OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
+    RelayRtts(Vec<(String, Option<u32>)>),
     PrivateCloud(Result<PrivateCloudStatusView, String>),
     PrivateCloudPeers(Result<Vec<MeshNodeSummary>, String>),
     ProxyTest(Result<NetworkProxyTestResult, String>),
@@ -101,9 +102,14 @@ pub enum LiteMsg {
     },
     RemoteClipboardPulled(Result<String, String>),
     PivCard(PivDetectedCardView),
+    PivStatusUpdated(PivRuntimeStatusView),
     PivUnlocked(Result<PivRuntimeStatusView, String>),
     PivSyncDone(Result<PivSyncOutcome, String>),
     PivProvisioned(Result<String, String>),
+    WolReadiness(Result<kuku_remote::wol::LocalWolReadinessReport, String>),
+    WolOsSetup(Result<kuku_remote::wol::LocalWolOsSetupResult, String>),
+    WolVerify(Result<kuku_remote::wol::LocalWolVerifyResult, String>),
+    WakeDeviceResult(Result<ops::WakeRemoteDeviceResult, String>),
     ShowMainWindow,
     RequestExit(i32),
 }
@@ -167,10 +173,17 @@ impl UiPort for LiteUiPort {
                 let parsed = serde_json::from_value::<PendingControlApprovalView>(payload).ok();
                 self.send(LiteMsg::IncomingApproval(parsed));
             }
-            "agent-host-guard-updated"
-            | "agent-host-status-updated"
-            | "piv-status-updated" => {
+            "agent-host-guard-updated" | "agent-host-status-updated" => {
                 self.send(LiteMsg::RefreshAll);
+            }
+            "piv-status-updated" => {
+                if let Ok(parsed) = serde_json::from_value::<PivRuntimeStatusView>(payload) {
+                    self.send(LiteMsg::PivStatusUpdated(parsed));
+                } else if let Some(st) = self.state.get() {
+                    self.send(LiteMsg::PivStatusUpdated(st.piv.status()));
+                } else {
+                    self.send(LiteMsg::RefreshAll);
+                }
             }
             "account-sso-approved" => {
                 if let Some(st) = self.state.get() {
@@ -381,13 +394,20 @@ pub struct LiteAppState {
     pub manual_approval_toggle: bool,
     pub same_account_verify_toggle: bool,
     pub lan_only_toggle: bool,
-    pub forbid_unencrypted_direct_toggle: bool,
+    pub require_piv_hardware_controller_toggle: bool,
+    pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
     pub mcp_allowed_toggle: bool,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
     pub mcp_write_toggle: bool,
+    pub wol_readiness: Option<kuku_remote::wol::LocalWolReadinessReport>,
+    pub wol_setup_result: Option<kuku_remote::wol::LocalWolOsSetupResult>,
+    pub wol_verify_result: Option<kuku_remote::wol::LocalWolVerifyResult>,
+    pub wol_selected_macs: Vec<String>,
+    pub wol_bios_confirmed: bool,
+    pub wol_enabled_toggle: bool,
 
     // Account tab inputs
     pub email_input: String,
@@ -416,6 +436,13 @@ pub struct LiteAppState {
     pub proxy_bypass_input: String,
     pub direct_encryption_mode: String,
     pub allow_wan_p2p_unencrypted_toggle: bool,
+    pub preferred_self_hosted_relay_id: String,
+    pub preferred_official_relay_id: String,
+    pub prefer_official_relay_only: bool,
+    pub connection_route_mode: String,
+    pub relay_transport_mode: String,
+    pub relay_disable_dscp: bool,
+    pub relay_rtts: HashMap<String, Option<u32>>,
 
     // Service tab inputs
     pub launch_at_login_toggle: bool,
@@ -449,10 +476,12 @@ pub struct LiteAppState {
     pub piv_status: PivRuntimeStatusView,
     pub piv_card: Option<PivDetectedCardView>,
     pub piv_pin_input: String,
+    pub piv_provision_pin_input: String,
     pub piv_force_retry: bool,
     pub piv_sync_passphrase: String,
     pub piv_provision_dir: String,
     pub piv_provision_label: String,
+    pub last_piv_poll_ms: u64,
     #[cfg(feature = "readme-demo")]
     pub demo_active: bool,
     #[cfg(feature = "readme-demo")]
@@ -483,7 +512,7 @@ impl LiteAppState {
             NetworkProxyMode::Custom => 2,
         };
         let trusted_controllers = ops::list_trusted_controllers(&backend);
-        let bookmarks = kuku_remote_backend::load_bookmarks(&backend.data_dir);
+        let bookmarks = ops::list_bookmarks(&backend);
         let piv_status = backend.piv.status();
 
         Self {
@@ -503,13 +532,20 @@ impl LiteAppState {
             manual_approval_toggle: host_status.manual_approval_enabled,
             same_account_verify_toggle: host_status.require_verify_for_same_account,
             lan_only_toggle: host_status.lan_only_mode,
-            forbid_unencrypted_direct_toggle: ui_prefs.host_min_direct_encryption_mode != "none",
+            require_piv_hardware_controller_toggle: host_status.require_piv_hardware_controller,
+            host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
             mcp_allowed_toggle: host_status.mcp_allowed,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
             mcp_write_toggle: host_status.mcp_allow_file_write,
+            wol_readiness: None,
+            wol_setup_result: None,
+            wol_verify_result: None,
+            wol_selected_macs: host_status.wol_selected_macs.clone(),
+            wol_bios_confirmed: host_status.wol_bios_confirmed,
+            wol_enabled_toggle: host_status.wol_enabled,
 
             email_input: account.email.clone().unwrap_or_default(),
             password_input: String::new(),
@@ -528,7 +564,7 @@ impl LiteAppState {
             new_relay_token: String::new(),
             new_relay_pubkey: String::new(),
             new_relay_conn_mode: "auto".to_owned(),
-            new_relay_link_mode: "hybrid".to_owned(),
+            new_relay_link_mode: "auto".to_owned(),
             relay_bundle_input: String::new(),
             relay_passphrase_input: ops::get_relay_sync_passphrase(&backend).unwrap_or_default(),
             private_cloud_url_input: private_cloud.ws_url.clone(),
@@ -539,6 +575,19 @@ impl LiteAppState {
             proxy_bypass_input: proxy_settings.bypass_hosts.clone(),
             direct_encryption_mode: ui_prefs.direct_encryption_mode.clone(),
             allow_wan_p2p_unencrypted_toggle: ui_prefs.allow_wan_p2p_unencrypted,
+            preferred_self_hosted_relay_id: ui_prefs
+                .preferred_self_hosted_relay_id
+                .clone()
+                .unwrap_or_default(),
+            preferred_official_relay_id: ui_prefs
+                .preferred_official_relay_id
+                .clone()
+                .unwrap_or_default(),
+            prefer_official_relay_only: ui_prefs.prefer_official_relay_only,
+            connection_route_mode: ui_prefs.connection_route_mode.clone(),
+            relay_transport_mode: ui_prefs.relay_transport_mode.clone(),
+            relay_disable_dscp: ui_prefs.relay_disable_dscp,
+            relay_rtts: HashMap::new(),
 
             launch_at_login_toggle: host_status.launch_at_login,
             close_to_tray_toggle: host_status.close_to_tray,
@@ -585,15 +634,71 @@ impl LiteAppState {
             piv_status,
             piv_card: None,
             piv_pin_input: String::new(),
+            piv_provision_pin_input: String::new(),
             piv_force_retry: false,
             piv_sync_passphrase: String::new(),
             piv_provision_dir: String::new(),
             piv_provision_label: String::new(),
+            last_piv_poll_ms: 0,
             #[cfg(feature = "readme-demo")]
             demo_active: false,
             #[cfg(feature = "readme-demo")]
             demo_krp_port: None,
         }
+    }
+
+    pub fn zeroize_sensitive_ram(&mut self) {
+        self.mesh_nodes.clear();
+        for bm in &mut self.bookmarks {
+            if let Some(ref mut pin) = bm.security_pin {
+                kuku_remote::zeroize_string(pin);
+            }
+        }
+        self.bookmarks.clear();
+        for r in &mut self.self_hosted_relays {
+            if let Some(ref mut tok) = r.access_token {
+                kuku_remote::zeroize_string(tok);
+            }
+        }
+        self.self_hosted_relays.clear();
+        kuku_remote::zeroize_string(&mut self.private_cloud.ws_url);
+        kuku_remote::zeroize_string(&mut self.private_cloud.peer_code);
+        kuku_remote::zeroize_string(&mut self.private_cloud.device_id);
+        self.private_cloud = PrivateCloudStatusView {
+            enabled: false,
+            ws_url: String::new(),
+            has_key: false,
+            peer_code: String::new(),
+            device_id: String::new(),
+        };
+        self.private_cloud_peers.clear();
+        self.lan_peers.clear();
+        kuku_remote::zeroize_string(&mut self.proxy_settings.custom_url);
+        kuku_remote::zeroize_string(&mut self.proxy_settings.bypass_hosts);
+        if let Some(ref mut det) = self.proxy_settings.detected_system_proxy {
+            kuku_remote::zeroize_string(det);
+        }
+        self.proxy_settings = NetworkProxySettingsView {
+            mode: NetworkProxyMode::System,
+            custom_url: String::new(),
+            control_plane_only: false,
+            bypass_hosts: String::new(),
+            detected_system_proxy: None,
+        };
+        self.diag_snapshot = None;
+        self.relay_rtts.clear();
+        self.preferred_self_hosted_relay_id.clear();
+        self.preferred_official_relay_id.clear();
+        kuku_remote::zeroize_string(&mut self.direct_pin_input);
+        kuku_remote::zeroize_string(&mut self.piv_pin_input);
+        kuku_remote::zeroize_string(&mut self.piv_provision_pin_input);
+        kuku_remote::zeroize_string(&mut self.piv_sync_passphrase);
+        kuku_remote::zeroize_string(&mut self.password_input);
+        kuku_remote::zeroize_string(&mut self.static_pin_input);
+        kuku_remote::zeroize_string(&mut self.new_relay_token);
+        kuku_remote::zeroize_string(&mut self.private_cloud_key_input);
+        kuku_remote::zeroize_string(&mut self.relay_passphrase_input);
+        kuku_remote::zeroize_string(&mut self.proxy_custom_url_input);
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
@@ -624,6 +729,120 @@ impl LiteAppState {
         });
     }
 
+    pub fn sync_relay_prefs_from_ui_prefs(
+        &mut self,
+        ui_prefs: &kuku_remote_backend::UiPreferencesView,
+    ) {
+        self.preferred_self_hosted_relay_id = ui_prefs
+            .preferred_self_hosted_relay_id
+            .clone()
+            .unwrap_or_default();
+        self.preferred_official_relay_id = ui_prefs
+            .preferred_official_relay_id
+            .clone()
+            .unwrap_or_default();
+        self.prefer_official_relay_only = ui_prefs.prefer_official_relay_only;
+        self.connection_route_mode = ui_prefs.connection_route_mode.clone();
+        self.relay_transport_mode = ui_prefs.relay_transport_mode.clone();
+        self.relay_disable_dscp = ui_prefs.relay_disable_dscp;
+    }
+
+    pub fn effective_self_hosted_relay_id(&self) -> String {
+        resolve_effective_self_hosted_relay_id(
+            &self.preferred_self_hosted_relay_id,
+            &self.self_hosted_relays,
+            self.private_cloud.enabled,
+        )
+    }
+
+    pub fn active_relay_summary(&self) -> String {
+        format_active_relay_summary(
+            self.lang,
+            &self.effective_self_hosted_relay_id(),
+            &self.preferred_official_relay_id,
+            &self.self_hosted_relays,
+            &self.official_relays,
+            self.private_cloud.enabled,
+        )
+    }
+
+    pub fn select_preferred_self_hosted_relay(&mut self, id: String) {
+        let trimmed = id.trim().to_owned();
+        self.preferred_self_hosted_relay_id = trimmed.clone();
+        let saved = ops::sync_ui_preferences_patch(
+            kuku_remote_backend::UiPreferencesPatch {
+                preferred_self_hosted_relay_id: Some(&trimmed),
+                ..Default::default()
+            },
+            &self.backend,
+        );
+        self.sync_relay_prefs_from_ui_prefs(&saved);
+    }
+
+    pub fn select_preferred_official_relay(&mut self, node_id: String) {
+        let trimmed = node_id.trim().to_owned();
+        let eff_sh = self.effective_self_hosted_relay_id();
+        let overriding_sh =
+            !eff_sh.is_empty() && eff_sh != kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID;
+        let next_sh_override = if overriding_sh && !trimmed.is_empty() {
+            Some(kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID)
+        } else {
+            None
+        };
+        self.preferred_official_relay_id = trimmed.clone();
+        if let Some(sh) = next_sh_override {
+            self.preferred_self_hosted_relay_id = sh.to_owned();
+        }
+        let saved = ops::sync_ui_preferences_patch(
+            kuku_remote_backend::UiPreferencesPatch {
+                preferred_official_relay_id: Some(&trimmed),
+                preferred_self_hosted_relay_id: next_sh_override,
+                ..Default::default()
+            },
+            &self.backend,
+        );
+        self.sync_relay_prefs_from_ui_prefs(&saved);
+        if next_sh_override.is_some() {
+            self.toast(
+                self.lang.pick(
+                    "已切换到官方中继并选中指定节点",
+                    "Switched priority to Official Relay with selected node",
+                ),
+                false,
+            );
+        }
+    }
+
+    pub fn probe_all_relay_rtts(&mut self) {
+        if self.is_busy("relay_probe") {
+            return;
+        }
+        let mut endpoints: Vec<(String, String)> = Vec::new();
+        for node in &self.official_relays {
+            endpoints.push((node.node_id.clone(), node.ws_url.clone()));
+        }
+        for node in &self.self_hosted_relays {
+            endpoints.push((node.id.clone(), node.ws_url.clone()));
+        }
+        if self.private_cloud.enabled && !self.private_cloud.ws_url.trim().is_empty() {
+            endpoints.push(("private-cloud".to_owned(), self.private_cloud.ws_url.clone()));
+        }
+        if endpoints.is_empty() {
+            self.toast(
+                self.lang.pick(
+                    "暂无可测速的中继节点，请先登录或添加节点",
+                    "No relay nodes available to probe yet",
+                ),
+                false,
+            );
+            return;
+        }
+        self.set_busy("relay_probe", true);
+        self.spawn_backend(async move {
+            LiteMsg::RelayRtts(ops::probe_relay_nodes_rtt(endpoints).await)
+        });
+    }
+
     pub fn connect_mesh_node(&mut self, node: MeshNodeSummary) {
         if self.is_busy("remote_connect") {
             return;
@@ -639,19 +858,33 @@ impl LiteAppState {
             kuku_proto::DiagLevel::Info,
             "lite.remote",
             &format!(
-                "connect_mesh_node start target={} name={} os={}",
-                node.device_id, node.display_name, node.os_platform
+                "connect_mesh_node start target={} name={} os={} sh_pref={:?} official_pref={:?}",
+                node.device_id,
+                node.display_name,
+                node.os_platform,
+                self.preferred_self_hosted_relay_id,
+                self.preferred_official_relay_id
             ),
         );
         let pin = (!self.direct_pin_input.trim().is_empty())
             .then(|| self.direct_pin_input.trim().to_owned());
+        let preferred_official = (!self.preferred_official_relay_id.trim().is_empty())
+            .then(|| self.preferred_official_relay_id.trim().to_owned());
         let b = Arc::clone(&self.backend);
         let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
         self.busy_flags.insert("remote_connect", true);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
-                crate::remote_session::connect_mesh_node(node, pin, b, ui_port, tx).await,
+                crate::remote_session::connect_mesh_node(
+                    node,
+                    pin,
+                    preferred_official,
+                    b,
+                    ui_port,
+                    tx,
+                )
+                .await,
             )
         });
     }
@@ -696,6 +929,7 @@ impl LiteAppState {
         self.manual_approval_toggle = st.manual_approval_enabled;
         self.same_account_verify_toggle = st.require_verify_for_same_account;
         self.lan_only_toggle = st.lan_only_mode;
+        self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
         self.mcp_allowed_toggle = st.mcp_allowed;
@@ -706,6 +940,9 @@ impl LiteAppState {
         self.close_to_tray_toggle = st.close_to_tray;
         self.silent_autostart_toggle = st.silent_autostart;
         self.remember_hosting_toggle = st.remember_hosting_state;
+        self.wol_selected_macs = st.wol_selected_macs.clone();
+        self.wol_bios_confirmed = st.wol_bios_confirmed;
+        self.wol_enabled_toggle = st.wol_enabled;
         self.host_status = st;
         self.trusted_controllers = ops::list_trusted_controllers(&self.backend);
     }
@@ -750,6 +987,10 @@ impl LiteAppState {
                 kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
             )
         });
+        let st4 = Arc::clone(&self.backend);
+        self.spawn_backend(async move {
+            LiteMsg::WolReadiness(ops::inspect_local_wol_readiness(None, &st4).await)
+        });
         let _ = st;
     }
 
@@ -782,6 +1023,69 @@ impl LiteAppState {
     }
 }
 
+pub fn resolve_effective_self_hosted_relay_id(
+    preferred_sh_id: &str,
+    self_hosted_relays: &[SelfHostedRelayNode],
+    private_cloud_enabled: bool,
+) -> String {
+    let trimmed = preferred_sh_id.trim();
+    if trimmed == kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID {
+        return kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned();
+    }
+    if trimmed == "private-cloud" && private_cloud_enabled {
+        return "private-cloud".to_owned();
+    }
+    if !trimmed.is_empty() && self_hosted_relays.iter().any(|n| n.id == trimmed) {
+        return trimmed.to_owned();
+    }
+    if let Some(with_token) = self_hosted_relays.iter().find(|n| {
+        n.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    }) {
+        return with_token.id.clone();
+    }
+    if let Some(first) = self_hosted_relays.first() {
+        return first.id.clone();
+    }
+    if private_cloud_enabled {
+        return "private-cloud".to_owned();
+    }
+    String::new()
+}
+
+pub fn format_active_relay_summary(
+    lang: Lang,
+    effective_sh_id: &str,
+    preferred_official_id: &str,
+    self_hosted_relays: &[SelfHostedRelayNode],
+    official_relays: &[OfficialRelayNodeCert],
+    private_cloud_enabled: bool,
+) -> String {
+    if !effective_sh_id.is_empty() && effective_sh_id != kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID {
+        if effective_sh_id == "private-cloud" && private_cloud_enabled {
+            return lang.pick("私有云节点", "Private Cloud").to_owned();
+        }
+        if let Some(sh) = self_hosted_relays.iter().find(|n| n.id == effective_sh_id) {
+            return format!("{}: {}", lang.pick("自建中继", "Self-Hosted"), sh.name);
+        }
+    }
+    let trimmed_off = preferred_official_id.trim();
+    if !trimmed_off.is_empty() {
+        if let Some(node) = official_relays.iter().find(|n| n.node_id == trimmed_off) {
+            return format!(
+                "{}: {} ({})",
+                lang.pick("官方中继", "Official"),
+                node.display_name,
+                node.region
+            );
+        }
+        return format!("{}: {}", lang.pick("官方中继", "Official"), trimmed_off);
+    }
+    lang.pick("官方中继 · 自动选优", "Official · Auto Best")
+        .to_owned()
+}
+
 pub fn short_id(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
     if chars.len() <= 14 {
@@ -790,5 +1094,88 @@ pub fn short_id(id: &str) -> String {
         let head: String = chars[..8].iter().collect();
         let tail: String = chars[chars.len() - 4..].iter().collect();
         format!("{head}…{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_active_relay_summary, resolve_effective_self_hosted_relay_id, Lang};
+    use kuku_proto::{OfficialRelayNodeCert, SelfHostedRelayNode};
+
+    fn sample_sh(id: &str, name: &str, token: Option<&str>) -> SelfHostedRelayNode {
+        SelfHostedRelayNode {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            ws_url: format!("wss://{id}.example.com:8443"),
+            access_token: token.map(str::to_owned),
+            server_pubkey_hex: None,
+            connection_mode: Some("auto".to_owned()),
+            link_mode: Some("auto".to_owned()),
+            updated_at_ms: 0,
+        }
+    }
+
+    fn sample_off(id: &str, name: &str, region: &str) -> OfficialRelayNodeCert {
+        OfficialRelayNodeCert {
+            node_id: id.to_owned(),
+            display_name: name.to_owned(),
+            region: region.to_owned(),
+            ws_url: format!("wss://{id}.kukuvm.com"),
+            node_pubkey_hex: String::new(),
+            issued_at_ms: 0,
+            expires_at_ms: 0,
+            signature_hex: String::new(),
+        }
+    }
+
+    #[test]
+    fn effective_self_hosted_relay_id_respects_priority_and_official_override() {
+        let relays = vec![
+            sample_sh("sh-1", "Node One", None),
+            sample_sh("sh-2", "Node Two", Some("tok-2")),
+        ];
+        assert_eq!(
+            resolve_effective_self_hosted_relay_id("", &relays, false),
+            "sh-2"
+        );
+        assert_eq!(
+            resolve_effective_self_hosted_relay_id("sh-1", &relays, false),
+            "sh-1"
+        );
+        assert_eq!(
+            resolve_effective_self_hosted_relay_id("__official__", &relays, true),
+            "__official__"
+        );
+        assert_eq!(
+            resolve_effective_self_hosted_relay_id("private-cloud", &relays, true),
+            "private-cloud"
+        );
+        assert_eq!(
+            resolve_effective_self_hosted_relay_id("missing", &[], false),
+            ""
+        );
+    }
+
+    #[test]
+    fn active_relay_summary_formats_official_self_hosted_and_private_cloud() {
+        let relays = vec![sample_sh("sh-1", "OfficeRelay", Some("tok"))];
+        let official = vec![sample_off("hk-1", "Hong Kong 01", "HK")];
+
+        assert_eq!(
+            format_active_relay_summary(Lang::Zh, "", "", &relays, &official, false),
+            "官方中继 · 自动选优"
+        );
+        assert_eq!(
+            format_active_relay_summary(Lang::En, "__official__", "hk-1", &relays, &official, true),
+            "Official: Hong Kong 01 (HK)"
+        );
+        assert_eq!(
+            format_active_relay_summary(Lang::Zh, "sh-1", "hk-1", &relays, &official, false),
+            "自建中继: OfficeRelay"
+        );
+        assert_eq!(
+            format_active_relay_summary(Lang::En, "private-cloud", "", &relays, &official, true),
+            "Private Cloud"
+        );
     }
 }

@@ -872,16 +872,45 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
 /// Win32 modal window drag/resize loops (`WM_ENTERSIZEMOVE`) never stall or drop the WebView stream.
 pub fn tune_loopback_frame_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
-    let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let sock_ref = socket2::SockRef::from(stream);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
 }
 
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 25;
+        let lowat: libc::c_int = 128 * 1024;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                KUKU_TCP_NOTSENT_LOWAT,
+                (&raw const lowat).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
     if !crate::p2p_config::is_relay_dscp_disabled() {
         let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
     }
@@ -896,8 +925,11 @@ fn build_tuned_v4_socket(
 ) -> Option<tokio::net::TcpSocket> {
     let s = tokio::net::TcpSocket::new_v4().ok()?;
     let sref = socket2::SockRef::from(&s);
-    let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
     if let Some((local_v4, if_idx)) = bind_if {
         crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
         if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
@@ -930,8 +962,11 @@ fn build_tuned_v6_socket(
 ) -> Option<tokio::net::TcpSocket> {
     let s = tokio::net::TcpSocket::new_v6().ok()?;
     let sref = socket2::SockRef::from(&s);
-    let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
     if let Some((local_v6, if_idx)) = bind_if {
         crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
         if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
@@ -1112,15 +1147,17 @@ fn should_log_tun_bypass_warn() -> bool {
 }
 
 async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct;
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
             let (phys_cand, headstart_ms) =
                 if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
-                    (Some(lan_phys), 120u64)
+                    (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
                 } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                     (
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
-                        65u64,
+                        if is_explicit_direct { 400u64 } else { 65u64 },
                     )
                 } else {
                     (None, 120u64)
@@ -1188,7 +1225,11 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
             {
                 let phys_fut = phys_sock.connect(sock_addr);
                 tokio::pin!(phys_fut);
-                let headstart = tokio::time::sleep(Duration::from_millis(65));
+                let headstart = tokio::time::sleep(Duration::from_millis(if is_explicit_direct {
+                    400
+                } else {
+                    65
+                }));
                 tokio::pin!(headstart);
                 tokio::select! {
                     biased;
@@ -1270,6 +1311,8 @@ async fn fast_tcp_connect_opts(
         .unwrap_or(tcp_addr);
     let enforce_global_dns = reject_non_global_dns && is_domain_hostname(host_only);
 
+    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct;
     let cached_addrs = DNS_CACHE
         .get_or_init(|| RwLock::new(HashMap::new()))
         .read()
@@ -1278,10 +1321,21 @@ async fn fast_tcp_connect_opts(
             g.get(tcp_addr)
                 .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(120))
                 .map(|(addrs, _)| addrs.clone())
+        })
+        .filter(|addrs| {
+            !(is_explicit_direct
+                && addrs.iter().all(|a| is_fake_tun_ipv4(a.ip()))
+                && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some())
         });
 
     let addrs = if let Some(list) = cached_addrs {
-        list
+        if is_explicit_direct && list.iter().any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip())) {
+            list.into_iter()
+                .filter(|a| !is_fake_tun_ipv4(a.ip()))
+                .collect()
+        } else {
+            list
+        }
     } else {
         let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
             .await
@@ -1324,28 +1378,40 @@ async fn fast_tcp_connect_opts(
         let mut resolved = interleaved;
         // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address, query real public `A`
         // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
-        // while keeping the Fake-IP fallback for genuinely blocked/overseas domains!
+        // while keeping the Fake-IP fallback for genuinely blocked/overseas domains (unless Direct
+        // proxy mode explicitly requires bypassing TUN when real IPv4s succeeded)!
         if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-                && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
-                    && let Ok(port_num) = port_part.parse::<u16>() {
-                        let real_v4s = resolve_real_ipv4_via_physical_dns(
-                            host_part,
-                            port_num,
-                            phys_bind,
-                            Duration::from_millis(220),
-                        )
-                        .await;
-                        if !real_v4s.is_empty() {
-                            let mut merged = real_v4s;
-                            for orig in resolved {
-                                if !merged.contains(&orig) {
-                                    merged.push(orig);
-                                }
-                            }
-                            resolved = merged;
-                        }
+            && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+            && let Ok(port_num) = port_part.parse::<u16>()
+        {
+            let real_v4s = resolve_real_ipv4_via_physical_dns(
+                host_part,
+                port_num,
+                phys_bind,
+                Duration::from_millis(if is_explicit_direct { 400 } else { 220 }),
+            )
+            .await;
+            if !real_v4s.is_empty() {
+                let mut merged = real_v4s;
+                for orig in resolved {
+                    if is_explicit_direct && is_fake_tun_ipv4(orig.ip()) {
+                        continue;
                     }
+                    if !merged.contains(&orig) {
+                        merged.push(orig);
+                    }
+                }
+                resolved = merged;
+            }
+        }
+        if is_explicit_direct
+            && resolved
+                .iter()
+                .any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip()))
+        {
+            resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
+        }
         let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(mut g) = cache.write() {
             if g.len() > 256 {
@@ -1928,44 +1994,47 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     payload: &[u8],
     mask_client: bool,
 ) -> io::Result<()> {
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0f));
+    let mut header = [0u8; 14];
+    header[0] = 0x80 | (opcode & 0x0f);
     let mask_bit = if mask_client { 0x80u8 } else { 0x00u8 };
-
-    if payload.len() < 126 {
-        header.push(mask_bit | (payload.len() as u8));
+    let mut hdr_len = if payload.len() < 126 {
+        header[1] = mask_bit | (payload.len() as u8);
+        2
     } else if payload.len() <= u16::MAX as usize {
-        header.push(mask_bit | 126);
-        header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        header[1] = mask_bit | 126;
+        header[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        4
     } else {
-        header.push(mask_bit | 127);
-        header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    }
+        header[1] = mask_bit | 127;
+        header[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        10
+    };
 
     if mask_client {
         let mask: [u8; 4] = rand::random();
-        header.extend_from_slice(&mask);
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
-        frame.extend_from_slice(&header);
+        header[hdr_len..hdr_len + 4].copy_from_slice(&mask);
+        hdr_len += 4;
+        let mut frame = Vec::with_capacity(hdr_len + payload.len());
+        frame.extend_from_slice(&header[..hdr_len]);
         let payload_start = frame.len();
         frame.extend_from_slice(payload);
         xor_mask_in_place(&mut frame[payload_start..], mask);
         writer.write_all(&frame).await?;
     } else if payload.len() <= 256 * 1024 {
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
-        frame.extend_from_slice(&header);
+        let mut frame = Vec::with_capacity(hdr_len + payload.len());
+        frame.extend_from_slice(&header[..hdr_len]);
         frame.extend_from_slice(payload);
         writer.write_all(&frame).await?;
     } else {
-        writer.write_all(&header).await?;
+        writer.write_all(&header[..hdr_len]).await?;
         writer.write_all(payload).await?;
     }
     writer.flush().await
 }
 
 /// Writes a split `[head, tail]` WebSocket frame using zero-copy vectored `IoSlice` I/O on unmasked
-/// Direct server->client streams (`mask_client == false`), avoiding any heap allocation or `memcpy`
-/// of large `Weak` (`0x7D`) or `None` (`0x7C`) video/file frame tails.
+/// Direct server->client streams (`mask_client == false`) and a single combined allocation on
+/// client-masked streams (`mask_client == true`).
 pub async fn write_ws_frame_split<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     opcode: u8,
@@ -1975,10 +2044,31 @@ pub async fn write_ws_frame_split<W: AsyncWriteExt + Unpin>(
 ) -> io::Result<()> {
     let total_len = head.len() + tail.len();
     if mask_client {
-        let mut combined = Vec::with_capacity(total_len);
-        combined.extend_from_slice(head);
-        combined.extend_from_slice(tail);
-        return write_ws_frame(writer, opcode, &combined, true).await;
+        let mut ws_hdr = [0u8; 14];
+        ws_hdr[0] = 0x80 | (opcode & 0x0f);
+        let base_len = if total_len < 126 {
+            ws_hdr[1] = 0x80 | (total_len as u8);
+            2
+        } else if total_len <= u16::MAX as usize {
+            ws_hdr[1] = 0x80 | 126;
+            ws_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            4
+        } else {
+            ws_hdr[1] = 0x80 | 127;
+            ws_hdr[2..10].copy_from_slice(&(total_len as u64).to_be_bytes());
+            10
+        };
+        let mask: [u8; 4] = rand::random();
+        ws_hdr[base_len..base_len + 4].copy_from_slice(&mask);
+        let hdr_len = base_len + 4;
+        let mut frame = Vec::with_capacity(hdr_len + total_len);
+        frame.extend_from_slice(&ws_hdr[..hdr_len]);
+        let payload_start = frame.len();
+        frame.extend_from_slice(head);
+        frame.extend_from_slice(tail);
+        xor_mask_in_place(&mut frame[payload_start..], mask);
+        writer.write_all(&frame).await?;
+        return writer.flush().await;
     }
 
     let mut ws_hdr = [0u8; 10];

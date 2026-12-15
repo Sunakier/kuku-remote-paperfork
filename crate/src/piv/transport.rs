@@ -1,24 +1,42 @@
 //! Zero-static-link cross-platform PC/SC transport (`winscard.dll`, `PCSC.framework`,
 //! `dlopen("libpcsclite.so.1")`) + software-emulated `MockPivCard` for unit testing (`docs/22` §7).
 
+#[cfg(any(test, feature = "piv-mock"))]
 use std::collections::HashMap;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(
+    any(target_os = "windows", target_os = "macos", target_os = "linux"),
+    not(target_os = "windows")
+))]
 use std::ffi::CStr;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::ffi::{CString, c_char, c_void};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::ptr;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::sync::{Arc, OnceLock};
 
+#[cfg(any(test, feature = "piv-mock"))]
 use ring::rand::SystemRandom;
+#[cfg(any(test, feature = "piv-mock"))]
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+#[cfg(any(test, feature = "piv-mock"))]
+use subtle::ConstantTimeEq;
 
+#[cfg(any(test, feature = "piv-mock"))]
 use super::apdu::{
-    PIV_AID, PIV_ALG_ECC_P256, PIV_KEY_PIN, PRINTED_INFO_OBJ, PivCardTransport, PivSlot,
-    encode_tlv, parse_ber_tlv_find, parse_tlv_len,
+    DEFAULT_FACTORY_MANAGEMENT_KEY_9B, PIV_AID, PIV_ALG_3DES_ECB, PIV_ALG_ECC_P256, PIV_KEY_MGMT,
+    PIV_KEY_PIN, PRINTED_INFO_OBJ, PivSlot, encode_tlv, parse_ber_tlv_find, parse_tlv_len,
+    tdes_ecb_encrypt_block,
 };
+use super::apdu::PivCardTransport;
 
 // ============================================================================
-// Platform-exact PC/SC C ABI Types & Constants
+// Platform-exact PC/SC C ABI Types & Constants (Desktop: Windows/macOS/Linux)
 // ============================================================================
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod pcsc_impl {
+    use super::*;
 
 #[cfg(target_os = "windows")]
 pub type ScardContext = usize;
@@ -38,13 +56,13 @@ pub type ScardDword = u32;
 #[cfg(target_os = "macos")]
 pub type ScardResult = i32;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub type ScardContext = libc::c_long;
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub type ScardHandle = libc::c_long;
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub type ScardDword = libc::c_ulong;
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub type ScardResult = libc::c_long;
 
 pub const SCARD_S_SUCCESS: ScardResult = 0;
@@ -157,6 +175,8 @@ type FnGetStatusChangeA = unsafe extern "system" fn(
     ScardDword,
 ) -> ScardResult;
 type FnCancel = unsafe extern "system" fn(ScardContext) -> ScardResult;
+type FnBeginTransaction = unsafe extern "system" fn(ScardHandle) -> ScardResult;
+type FnEndTransaction = unsafe extern "system" fn(ScardHandle, ScardDword) -> ScardResult;
 
 pub struct PcscApi {
     establish_context: FnEstablishContext,
@@ -167,6 +187,8 @@ pub struct PcscApi {
     transmit: FnTransmit,
     get_status_change: FnGetStatusChangeA,
     cancel: Option<FnCancel>,
+    begin_transaction: Option<FnBeginTransaction>,
+    end_transaction: Option<FnEndTransaction>,
 }
 
 unsafe impl Send for PcscApi {}
@@ -178,11 +200,22 @@ static PCSC_API: OnceLock<Result<Arc<PcscApi>, String>> = OnceLock::new();
 unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetSystemDirectoryA(lp_buffer: *mut u8, u_size: u32) -> u32;
         fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
     }
 
-    let handle = unsafe { LoadLibraryA(c"winscard.dll".as_ptr()) };
+    let mut sys_dir_buf = [0u8; 512];
+    let dir_len = unsafe { GetSystemDirectoryA(sys_dir_buf.as_mut_ptr(), sys_dir_buf.len() as u32) };
+    if dir_len == 0 || (dir_len as usize) >= sys_dir_buf.len() {
+        return Err("GetSystemDirectoryA 失败，无法安全定位 System32\\winscard.dll".into());
+    }
+    let sys_dir = std::str::from_utf8(&sys_dir_buf[..dir_len as usize])
+        .map_err(|_| "System32 路径非有效 UTF-8".to_owned())?;
+    let full_dll_path = format!("{}\\winscard.dll", sys_dir.trim_end_matches('\\'));
+    let c_dll_path = CString::new(full_dll_path)
+        .map_err(|_| "winscard.dll 路径包含非法 NUL 字节".to_owned())?;
+    let handle = unsafe { LoadLibraryA(c_dll_path.as_ptr()) };
     if handle.is_null() {
         return Err("winscard.dll 不可用，无法访问智能卡服务".into());
     }
@@ -195,12 +228,16 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
             unsafe { std::mem::transmute::<*const c_void, $ty>(sym) }
         }};
     }
-    let cancel_sym = unsafe { GetProcAddress(handle, c"SCardCancel".as_ptr()) };
-    let cancel = if cancel_sym.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*const c_void, FnCancel>(cancel_sym) })
-    };
+    macro_rules! load_opt_sym {
+        ($name:literal, $ty:ty) => {{
+            let sym = unsafe { GetProcAddress(handle, $name.as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*const c_void, $ty>(sym) })
+            }
+        }};
+    }
     Ok(Arc::new(PcscApi {
         establish_context: load_sym!(c"SCardEstablishContext", FnEstablishContext),
         release_context: load_sym!(c"SCardReleaseContext", FnReleaseContext),
@@ -209,7 +246,9 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
         disconnect: load_sym!(c"SCardDisconnect", FnDisconnect),
         transmit: load_sym!(c"SCardTransmit", FnTransmit),
         get_status_change: load_sym!(c"SCardGetStatusChangeA", FnGetStatusChangeA),
-        cancel,
+        cancel: load_opt_sym!(c"SCardCancel", FnCancel),
+        begin_transaction: load_opt_sym!(c"SCardBeginTransaction", FnBeginTransaction),
+        end_transaction: load_opt_sym!(c"SCardEndTransaction", FnEndTransaction),
     }))
 }
 
@@ -244,12 +283,16 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
             unsafe { std::mem::transmute::<*mut c_void, $ty>(sym) }
         }};
     }
-    let cancel_sym = unsafe { libc::dlsym(handle, c"SCardCancel".as_ptr()) };
-    let cancel = if cancel_sym.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, FnCancel>(cancel_sym) })
-    };
+    macro_rules! load_opt_sym {
+        ($name:literal, $ty:ty) => {{
+            let sym = unsafe { libc::dlsym(handle, $name.as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(sym) })
+            }
+        }};
+    }
     Ok(Arc::new(PcscApi {
         establish_context: load_sym!(c"SCardEstablishContext", FnEstablishContext),
         release_context: load_sym!(c"SCardReleaseContext", FnReleaseContext),
@@ -258,7 +301,9 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
         disconnect: load_sym!(c"SCardDisconnect", FnDisconnect),
         transmit: load_sym!(c"SCardTransmit", FnTransmit),
         get_status_change: load_sym!(c"SCardGetStatusChange", FnGetStatusChangeA),
-        cancel,
+        cancel: load_opt_sym!(c"SCardCancel", FnCancel),
+        begin_transaction: load_opt_sym!(c"SCardBeginTransaction", FnBeginTransaction),
+        end_transaction: load_opt_sym!(c"SCardEndTransaction", FnEndTransaction),
     }))
 }
 
@@ -268,9 +313,22 @@ pub fn load_pcsc_api() -> Result<Arc<PcscApi>, String> {
         .clone()
 }
 
-pub struct PcscContext {
+struct PcscContextInner {
     api: Arc<PcscApi>,
     ctx: ScardContext,
+}
+
+impl Drop for PcscContextInner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.api.release_context)(self.ctx);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PcscContext {
+    inner: Arc<PcscContextInner>,
 }
 
 impl PcscContext {
@@ -283,28 +341,32 @@ impl PcscContext {
         if rc != SCARD_S_SUCCESS {
             return Err(format!("SCardEstablishContext failed: 0x{:08X}", rc as u32));
         }
-        Ok(Self { api, ctx })
+        Ok(Self {
+            inner: Arc::new(PcscContextInner { api, ctx }),
+        })
     }
 
     pub fn raw_ctx(&self) -> ScardContext {
-        self.ctx
+        self.inner.ctx
     }
 
     pub fn api(&self) -> &Arc<PcscApi> {
-        &self.api
+        &self.inner.api
     }
 
     pub fn cancel(&self) {
-        if let Some(cancel_fn) = self.api.cancel {
+        if let Some(cancel_fn) = self.inner.api.cancel {
             unsafe {
-                let _ = cancel_fn(self.ctx);
+                let _ = cancel_fn(self.inner.ctx);
             }
         }
     }
 
     pub fn list_readers(&self) -> Result<Vec<String>, String> {
         let mut len: ScardDword = 0;
-        let rc = unsafe { (self.api.list_readers)(self.ctx, ptr::null(), ptr::null_mut(), &mut len) };
+        let rc = unsafe {
+            (self.inner.api.list_readers)(self.inner.ctx, ptr::null(), ptr::null_mut(), &mut len)
+        };
         if (rc as u32) == SCARD_E_NO_READERS_AVAILABLE || len == 0 {
             return Ok(Vec::new());
         }
@@ -313,8 +375,8 @@ impl PcscContext {
         }
         let mut buf = vec![0u8; len as usize];
         let rc2 = unsafe {
-            (self.api.list_readers)(
-                self.ctx,
+            (self.inner.api.list_readers)(
+                self.inner.ctx,
                 ptr::null(),
                 buf.as_mut_ptr().cast::<c_char>(),
                 &mut len,
@@ -347,8 +409,8 @@ impl PcscContext {
             return Ok(false);
         }
         let rc = unsafe {
-            (self.api.get_status_change)(
-                self.ctx,
+            (self.inner.api.get_status_change)(
+                self.inner.ctx,
                 timeout_ms as ScardDword,
                 states.as_mut_ptr(),
                 states.len() as ScardDword,
@@ -368,8 +430,8 @@ impl PcscContext {
         let mut handle: ScardHandle = 0;
         let mut active_proto: ScardDword = 0;
         let rc = unsafe {
-            (self.api.connect)(
-                self.ctx,
+            (self.inner.api.connect)(
+                self.inner.ctx,
                 c_reader.as_ptr(),
                 SCARD_SHARE_SHARED,
                 SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
@@ -393,29 +455,76 @@ impl PcscContext {
         }
 
         Ok(PcscCard {
-            api: Arc::clone(&self.api),
+            ctx: self.clone(),
             handle,
             active_proto,
             reader_name: reader.to_owned(),
             atr_hex,
+            tx_depth: 0,
         })
     }
 }
 
-impl Drop for PcscContext {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = (self.api.release_context)(self.ctx);
-        }
-    }
-}
-
 pub struct PcscCard {
-    api: Arc<PcscApi>,
+    ctx: PcscContext,
     handle: ScardHandle,
     active_proto: ScardDword,
     reader_name: String,
     atr_hex: String,
+    tx_depth: usize,
+}
+
+impl PcscCard {
+    /// Acquires an RAII exclusive PC/SC transaction (`SCardBeginTransaction` / `SCardEndTransaction`).
+    pub fn begin_transaction(&mut self) -> Result<PcscTransaction<'_>, String> {
+        <Self as PivCardTransport>::begin_transaction(self)?;
+        Ok(PcscTransaction { card: self })
+    }
+}
+
+pub struct PcscTransaction<'a> {
+    card: &'a mut PcscCard,
+}
+
+impl std::ops::Deref for PcscTransaction<'_> {
+    type Target = PcscCard;
+    fn deref(&self) -> &Self::Target {
+        self.card
+    }
+}
+
+impl std::ops::DerefMut for PcscTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.card
+    }
+}
+
+impl PivCardTransport for PcscTransaction<'_> {
+    fn reader_name(&self) -> &str {
+        self.card.reader_name()
+    }
+
+    fn atr_hex(&self) -> String {
+        self.card.atr_hex()
+    }
+
+    fn transmit_apdu(&mut self, apdu: &[u8]) -> Result<Vec<u8>, String> {
+        self.card.transmit_apdu(apdu)
+    }
+
+    fn begin_transaction(&mut self) -> Result<(), String> {
+        <PcscCard as PivCardTransport>::begin_transaction(self.card)
+    }
+
+    fn end_transaction(&mut self) {
+        <PcscCard as PivCardTransport>::end_transaction(self.card);
+    }
+}
+
+impl Drop for PcscTransaction<'_> {
+    fn drop(&mut self) {
+        <PcscCard as PivCardTransport>::end_transaction(self.card);
+    }
 }
 
 impl PivCardTransport for PcscCard {
@@ -427,6 +536,33 @@ impl PivCardTransport for PcscCard {
         self.atr_hex.clone()
     }
 
+    fn begin_transaction(&mut self) -> Result<(), String> {
+        if self.tx_depth == 0
+            && let Some(begin_fn) = self.ctx.api().begin_transaction
+        {
+            let rc = unsafe { begin_fn(self.handle) };
+            if rc != SCARD_S_SUCCESS {
+                return Err(format!("SCardBeginTransaction failed: 0x{:08X}", rc as u32));
+            }
+        }
+        self.tx_depth += 1;
+        Ok(())
+    }
+
+    fn end_transaction(&mut self) {
+        if self.tx_depth == 0 {
+            return;
+        }
+        self.tx_depth -= 1;
+        if self.tx_depth == 0
+            && let Some(end_fn) = self.ctx.api().end_transaction
+        {
+            unsafe {
+                let _ = end_fn(self.handle, SCARD_LEAVE_CARD);
+            }
+        }
+    }
+
     fn transmit_apdu(&mut self, apdu: &[u8]) -> Result<Vec<u8>, String> {
         let pci = ScardIoRequest {
             dw_protocol: self.active_proto,
@@ -435,7 +571,7 @@ impl PivCardTransport for PcscCard {
         let mut rx = vec![0u8; 4096];
         let mut rx_len = rx.len() as ScardDword;
         let rc = unsafe {
-            (self.api.transmit)(
+            (self.ctx.api().transmit)(
                 self.handle,
                 &pci,
                 apdu.as_ptr(),
@@ -455,8 +591,11 @@ impl PivCardTransport for PcscCard {
 
 impl Drop for PcscCard {
     fn drop(&mut self) {
+        while self.tx_depth > 0 {
+            <Self as PivCardTransport>::end_transaction(self);
+        }
         unsafe {
-            let _ = (self.api.disconnect)(self.handle, SCARD_LEAVE_CARD);
+            let _ = (self.ctx.api().disconnect)(self.handle, SCARD_LEAVE_CARD);
         }
     }
 }
@@ -471,22 +610,89 @@ pub fn connect_first_piv_card() -> Result<Option<(PcscContext, PcscCard)>, Strin
     let readers = ctx.list_readers()?;
     for reader in readers {
         if let Ok(mut card) = ctx.connect_reader(&reader)
-            && super::apdu::select_piv_applet(&mut card).is_ok()
+            && crate::piv::apdu::select_piv_applet(&mut card).is_ok()
         {
             return Ok(Some((ctx, card)));
         }
     }
     Ok(None)
 }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub use pcsc_impl::*;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+mod pcsc_stub {
+    use super::PivCardTransport;
+
+    #[derive(Clone, Default)]
+    pub struct PcscContext;
+
+    impl PcscContext {
+        pub fn establish() -> Result<Self, String> {
+            Err("PC/SC 硬件安全密钥仅支持 Windows / macOS / Linux 桌面平台".into())
+        }
+
+        pub fn list_readers(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+
+        pub fn connect_reader(&self, _reader: &str) -> Result<PcscCard, String> {
+            Err("PC/SC 硬件安全密钥仅支持桌面平台".into())
+        }
+    }
+
+    pub struct PcscCard {
+        reader_name: String,
+    }
+
+    impl PivCardTransport for PcscCard {
+        fn reader_name(&self) -> &str {
+            &self.reader_name
+        }
+
+        fn atr_hex(&self) -> String {
+            String::new()
+        }
+
+        fn transmit_apdu(&mut self, _apdu: &[u8]) -> Result<Vec<u8>, String> {
+            Err("PC/SC 硬件安全密钥仅支持桌面平台".into())
+        }
+    }
+
+    pub fn list_piv_readers() -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    pub fn connect_first_piv_card() -> Result<Option<(PcscContext, PcscCard)>, String> {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub use pcsc_stub::*;
 
 // ============================================================================
-// Software-Emulated MockPivCard (Full APDU + ring P-256 ECDSA/ECDH)
+// Software-Emulated MockPivCard (Full APDU + ring P-256 ECDSA/ECDH + 9B 3DES)
 // ============================================================================
+
+#[cfg(any(test, feature = "piv-mock"))]
+mod mock_piv {
+    use super::*;
+    use crate::{zeroize_bytes, zeroize_string};
 
 struct MockKeySlot {
     pkcs8_der: Vec<u8>,
     pub_sec1: Vec<u8>,
     scalar_d: [u8; 32],
+}
+
+impl Drop for MockKeySlot {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.pkcs8_der);
+        zeroize_bytes(&mut self.scalar_d);
+    }
 }
 
 pub struct MockPivCard {
@@ -496,9 +702,26 @@ pub struct MockPivCard {
     pin: String,
     pin_retries: u8,
     pin_verified: bool,
+    mgmt_key: [u8; 24],
+    pending_9b_witness: Option<[u8; 8]>,
+    mgmt_authenticated: bool,
     slots: HashMap<u8, MockKeySlot>,
     data_objects: HashMap<[u8; 3], Vec<u8>>,
     chained_buf: Vec<u8>,
+    pending_get_response: Vec<u8>,
+    max_response_chunk: Option<usize>,
+    force_wrong_le_once: Option<u8>,
+    reject_vendor_policy_tags: bool,
+}
+
+impl Drop for MockPivCard {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.pin);
+        zeroize_bytes(&mut self.mgmt_key);
+        if let Some(ref mut w) = self.pending_9b_witness {
+            zeroize_bytes(w);
+        }
+    }
 }
 
 impl MockPivCard {
@@ -510,9 +733,16 @@ impl MockPivCard {
             pin: initial_pin.to_owned(),
             pin_retries: 3,
             pin_verified: false,
+            mgmt_key: DEFAULT_FACTORY_MANAGEMENT_KEY_9B,
+            pending_9b_witness: None,
+            mgmt_authenticated: false,
             slots: HashMap::new(),
             data_objects: HashMap::new(),
             chained_buf: Vec::new(),
+            pending_get_response: Vec::new(),
+            max_response_chunk: None,
+            force_wrong_le_once: None,
+            reject_vendor_policy_tags: false,
         }
     }
 
@@ -520,9 +750,47 @@ impl MockPivCard {
         self.pin_retries = retries;
     }
 
+    pub fn set_mgmt_key_for_test(&mut self, key_24: &[u8; 24]) {
+        self.mgmt_key = *key_24;
+    }
+
+    pub fn is_mgmt_authenticated(&self) -> bool {
+        self.mgmt_authenticated
+    }
+
+    pub fn set_max_response_chunk_for_test(&mut self, max_chunk: Option<usize>) {
+        self.max_response_chunk = max_chunk;
+    }
+
+    pub fn set_force_wrong_le_once_for_test(&mut self, expected_le: Option<u8>) {
+        self.force_wrong_le_once = expected_le;
+    }
+
+    pub fn set_reject_vendor_policy_tags_for_test(&mut self, reject: bool) {
+        self.reject_vendor_policy_tags = reject;
+    }
+
+    pub fn seed_printed_info_raw_for_test(&mut self, raw_53_inner: Vec<u8>) {
+        self.data_objects.insert(PRINTED_INFO_OBJ, raw_53_inner);
+    }
+
+    pub fn get_printed_info_raw_for_test(&self) -> Option<&[u8]> {
+        self.data_objects.get(&PRINTED_INFO_OBJ).map(Vec::as_slice)
+    }
+
+    pub fn seed_gzip_cert_for_test(&mut self, slot: PivSlot, cert_der: &[u8]) {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(cert_der).unwrap();
+        let gz = enc.finish().unwrap();
+        let mut obj = encode_tlv(0x70, &gz).unwrap();
+        obj.extend_from_slice(&[0x71, 0x01, 0x01, 0xFE, 0x00]);
+        self.data_objects.insert(slot.cert_object_id(), obj);
+    }
+
     pub fn seed_foreign_corporate_cert(&mut self, slot: PivSlot) {
         let dummy_der = vec![0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x02, b'I', b'T'];
-        let mut obj = encode_tlv(0x70, &dummy_der);
+        let mut obj = encode_tlv(0x70, &dummy_der).unwrap();
         obj.extend_from_slice(&[0x71, 0x01, 0x00, 0xFE, 0x00]);
         self.data_objects.insert(slot.cert_object_id(), obj);
     }
@@ -548,6 +816,23 @@ impl MockPivCard {
 
     pub fn public_key_sec1(&self, slot: PivSlot) -> Option<Vec<u8>> {
         self.slots.get(&slot.key_ref()).map(|s| s.pub_sec1.clone())
+    }
+
+    fn finish_response(&mut self, payload: Vec<u8>) -> Vec<u8> {
+        if let Some(chunk_max) = self.max_response_chunk
+            && chunk_max > 0
+            && payload.len() > chunk_max
+        {
+            let mut out = payload[..chunk_max].to_vec();
+            let rest = &payload[chunk_max..];
+            self.pending_get_response = rest.to_vec();
+            let next_sw2 = rest.len().min(chunk_max).min(255) as u8;
+            out.extend_from_slice(&[0x61, next_sw2]);
+            return out;
+        }
+        let mut out = payload;
+        out.extend_from_slice(&[0x90, 0x00]);
+        out
     }
 }
 
@@ -588,17 +873,61 @@ impl PivCardTransport for MockPivCard {
         let ins = apdu[1];
         let p1 = apdu[2];
         let p2 = apdu[3];
-        let data = if apdu.len() > 5 {
-            let lc = apdu[4] as usize;
-            let end = (5 + lc).min(apdu.len());
-            &apdu[5..end]
+
+        // Handle GET RESPONSE (`00 C0 00 00 Le`)
+        if ins == 0xC0 {
+            if self.pending_get_response.is_empty() {
+                return Ok(vec![0x69, 0x85]);
+            }
+            let req_le = apdu.get(4).copied().unwrap_or(0);
+            let max_take = if req_le == 0 { 256 } else { req_le as usize };
+            let cap = self
+                .max_response_chunk
+                .map(|c| c.min(max_take))
+                .unwrap_or(max_take)
+                .min(self.pending_get_response.len());
+            let mut chunk: Vec<u8> = self.pending_get_response.drain(..cap).collect();
+            if self.pending_get_response.is_empty() {
+                chunk.extend_from_slice(&[0x90, 0x00]);
+            } else {
+                let next_sw2 = self
+                    .pending_get_response
+                    .len()
+                    .min(self.max_response_chunk.unwrap_or(255))
+                    .min(255) as u8;
+                chunk.extend_from_slice(&[0x61, next_sw2]);
+            }
+            return Ok(chunk);
+        }
+
+        let (data, has_trailing_le) = if apdu.len() == 4 {
+            (&[][..], false)
+        } else if apdu.len() == 5 {
+            (&[][..], true)
         } else {
-            &[]
+            let lc = apdu[4] as usize;
+            if apdu.len() < 5 + lc || apdu.len() > 5 + lc + 1 {
+                return Ok(vec![0x67, 0x00]);
+            }
+            (&apdu[5..5 + lc], apdu.len() == 5 + lc + 1)
         };
 
         if (cla & 0x10) != 0 {
+            if has_trailing_le {
+                return Ok(vec![0x67, 0x00]);
+            }
             self.chained_buf.extend_from_slice(data);
             return Ok(vec![0x90, 0x00]);
+        }
+
+        if let Some(expected_le) = self.force_wrong_le_once.take() {
+            let got_le = if has_trailing_le { apdu.last().copied() } else { None };
+            if got_le != Some(expected_le) {
+                self.force_wrong_le_once = Some(expected_le);
+                // Clear trigger after firing once on mismatch so next retry checks exact Le
+                self.force_wrong_le_once = None;
+                return Ok(vec![0x6C, expected_le]);
+            }
         }
 
         let full_data = if self.chained_buf.is_empty() {
@@ -651,13 +980,19 @@ impl PivCardTransport for MockPivCard {
                 if !self.piv_selected {
                     return Ok(vec![0x69, 0x85]);
                 }
+                if self.reject_vendor_policy_tags
+                    && let Some(ac) = parse_ber_tlv_find(&full_data, 0xAC)
+                    && (parse_ber_tlv_find(&ac, 0xAA).is_some()
+                        || parse_ber_tlv_find(&ac, 0xAB).is_some())
+                {
+                    return Ok(vec![0x6A, 0x80]);
+                }
                 let pub_pt = self.gen_slot(p2)?;
-                let inner = encode_tlv(0x86, &pub_pt);
+                let inner = encode_tlv(0x86, &pub_pt)?;
                 let mut outer = vec![0x7F, 0x49];
-                super::apdu::push_der_len(&mut outer, inner.len());
+                crate::piv::apdu::push_der_len(&mut outer, inner.len())?;
                 outer.extend_from_slice(&inner);
-                outer.extend_from_slice(&[0x90, 0x00]);
-                Ok(outer)
+                Ok(self.finish_response(outer))
             }
             0xCB => {
                 if !self.piv_selected {
@@ -675,9 +1010,8 @@ impl PivCardTransport for MockPivCard {
                 }
                 match self.data_objects.get(&obj_id) {
                     Some(val) => {
-                        let mut out = encode_tlv(0x53, val);
-                        out.extend_from_slice(&[0x90, 0x00]);
-                        Ok(out)
+                        let out = encode_tlv(0x53, val)?;
+                        Ok(self.finish_response(out))
                     }
                     None => Ok(vec![0x6A, 0x82]),
                 }
@@ -685,6 +1019,10 @@ impl PivCardTransport for MockPivCard {
             0xDB => {
                 if !self.piv_selected {
                     return Ok(vec![0x69, 0x85]);
+                }
+                // Case 3 strictness: PUT DATA MUST NOT carry a trailing Le byte!
+                if has_trailing_le {
+                    return Ok(vec![0x67, 0x00]);
                 }
                 let Some(tag_bytes) = parse_ber_tlv_find(&full_data, 0x5C) else {
                     return Ok(vec![0x6A, 0x80]);
@@ -703,7 +1041,44 @@ impl PivCardTransport for MockPivCard {
                 Ok(vec![0x90, 0x00])
             }
             0x87 => {
-                if !self.piv_selected || p1 != PIV_ALG_ECC_P256 {
+                if !self.piv_selected {
+                    return Ok(vec![0x69, 0x85]);
+                }
+                if p1 == PIV_ALG_3DES_ECB && p2 == PIV_KEY_MGMT {
+                    let dyn_auth = parse_ber_tlv_find(&full_data, 0x7C).unwrap_or(full_data);
+                    let Some(w_field) = parse_ber_tlv_find(&dyn_auth, 0x80) else {
+                        return Ok(vec![0x6A, 0x80]);
+                    };
+                    if w_field.is_empty() {
+                        // Step 1: Issue 8-byte encrypted witness
+                        let mut w = [0u8; 8];
+                        rand::RngCore::fill_bytes(&mut rand::rng(), &mut w);
+                        self.pending_9b_witness = Some(w);
+                        let enc_w = tdes_ecb_encrypt_block(&self.mgmt_key, &w);
+                        let out = encode_tlv(0x7C, &encode_tlv(0x80, &enc_w)?)?;
+                        return Ok(self.finish_response(out));
+                    }
+                    // Step 2: Verify decrypted witness (0x80) and encrypt challenge (0x81)
+                    let Some(expected_w) = self.pending_9b_witness.take() else {
+                        return Ok(vec![0x69, 0x85]);
+                    };
+                    if w_field.len() != 8 || w_field.ct_eq(&expected_w).unwrap_u8() != 1 {
+                        self.mgmt_authenticated = false;
+                        return Ok(vec![0x69, 0x82]);
+                    }
+                    let Some(chal) = parse_ber_tlv_find(&dyn_auth, 0x81) else {
+                        return Ok(vec![0x6A, 0x80]);
+                    };
+                    if chal.len() != 8 {
+                        return Ok(vec![0x6A, 0x80]);
+                    }
+                    self.mgmt_authenticated = true;
+                    let c_block: [u8; 8] = chal.try_into().unwrap();
+                    let enc_c = tdes_ecb_encrypt_block(&self.mgmt_key, &c_block);
+                    let out = encode_tlv(0x7C, &encode_tlv(0x82, &enc_c)?)?;
+                    return Ok(self.finish_response(out));
+                }
+                if p1 != PIV_ALG_ECC_P256 {
                     return Ok(vec![0x6A, 0x81]);
                 }
                 if !self.pin_verified {
@@ -716,9 +1091,8 @@ impl PivCardTransport for MockPivCard {
                 if let Some(peer_sec1) = parse_ber_tlv_find(&dyn_auth, 0x85) {
                     let shared = p256_ecdh_raw(&ks.scalar_d, &peer_sec1)
                         .map_err(|_| "mock P-256 ECDH failed".to_owned())?;
-                    let mut out = encode_tlv(0x7C, &encode_tlv(0x82, &shared));
-                    out.extend_from_slice(&[0x90, 0x00]);
-                    Ok(out)
+                    let out = encode_tlv(0x7C, &encode_tlv(0x82, &shared)?)?;
+                    Ok(self.finish_response(out))
                 } else if let Some(digest_bytes) = parse_ber_tlv_find(&dyn_auth, 0x81) {
                     let rng = SystemRandom::new();
                     let kp = EcdsaKeyPair::from_pkcs8(
@@ -730,9 +1104,8 @@ impl PivCardTransport for MockPivCard {
                     let sig = kp
                         .sign(&rng, &digest_bytes)
                         .map_err(|_| "mock ECDSA sign failed".to_owned())?;
-                    let mut out = encode_tlv(0x7C, &encode_tlv(0x82, sig.as_ref()));
-                    out.extend_from_slice(&[0x90, 0x00]);
-                    Ok(out)
+                    let out = encode_tlv(0x7C, &encode_tlv(0x82, sig.as_ref())?)?;
+                    Ok(self.finish_response(out))
                 } else {
                     Ok(vec![0x6A, 0x80])
                 }
@@ -1038,3 +1411,7 @@ fn p256_ecdh_raw(scalar_d: &[u8; 32], peer_sec1: &[u8]) -> Result<[u8; 32], Stri
     let x_aff = fe_mul(&acc.x, &z_inv2);
     Ok(fe_to_be(&x_aff))
 }
+}
+
+#[cfg(any(test, feature = "piv-mock"))]
+pub use mock_piv::MockPivCard;

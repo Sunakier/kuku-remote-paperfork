@@ -2096,7 +2096,14 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     }
 }
 
-pub fn init_process_dpi_awareness() {}
+pub fn init_process_dpi_awareness() {
+    #[cfg(target_os = "linux")]
+    if has_x11_env() {
+        // Ensure XInitThreads() runs once on the main thread before Tokio/host threads
+        // or winit/cpui open X11 connections.
+        let _ = X11Lib::get();
+    }
+}
 pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
 
 pub fn monitor_topology_epoch() -> u64 {

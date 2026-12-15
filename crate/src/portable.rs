@@ -23,6 +23,7 @@ pub enum PortableModeStatus {
     Standard,
     PortableWritable,
     PortableReadOnlyRam,
+    PortableReadOnlyAbort,
 }
 
 impl PortableModeStatus {
@@ -30,9 +31,75 @@ impl PortableModeStatus {
         !matches!(self, Self::Standard)
     }
 
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::PortableReadOnlyRam | Self::PortableReadOnlyAbort)
+    }
+
     pub fn is_read_only_ram(self) -> bool {
         matches!(self, Self::PortableReadOnlyRam)
     }
+
+    pub fn is_read_only_abort(self) -> bool {
+        matches!(self, Self::PortableReadOnlyAbort)
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn is_safe_portable_rel_data_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +162,7 @@ impl PortableConfig {
     pub fn parse_toml_str(raw: &str) -> Self {
         let mut cfg = Self::default();
         for line in raw.lines() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
+            let trimmed = strip_toml_comment(line).trim();
             if trimmed.is_empty() || trimmed.starts_with('[') {
                 continue;
             }
@@ -107,6 +174,7 @@ impl PortableConfig {
             let unquoted = val
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                 .unwrap_or(val);
             match key {
                 "schema_version" => {
@@ -114,7 +182,16 @@ impl PortableConfig {
                         cfg.schema_version = n;
                     }
                 }
-                "data_dir" if !unquoted.is_empty() => cfg.data_dir = unquoted.to_owned(),
+                "data_dir" if !unquoted.is_empty() => {
+                    if is_safe_portable_rel_data_dir(unquoted) {
+                        cfg.data_dir = unquoted.to_owned();
+                    } else {
+                        tracing::warn!(
+                            raw_data_dir = unquoted,
+                            "rejected unsafe portable data_dir (absolute or '..' path); keeping default"
+                        );
+                    }
+                }
                 "read_only_fallback" if !unquoted.is_empty() => {
                     cfg.read_only_fallback = unquoted.to_owned();
                 }
@@ -201,6 +278,48 @@ pub struct ResolvedDataDir {
     pub mode: PortableModeStatus,
     pub exe_dir: Option<PathBuf>,
     pub config: Option<PortableConfig>,
+    pub fatal_error: Option<String>,
+}
+
+fn suppress_os_core_dumps() {
+    #[cfg(unix)]
+    unsafe {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &rlim);
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetErrorMode(u_mode: u32) -> u32;
+        }
+        // SEM_FAILCRITICALERRORS (0x0001) | SEM_NOGPFAULTERRORBOX (0x0002)
+        let _ = SetErrorMode(0x0001 | 0x0002);
+    }
+}
+
+fn resolve_unwritable_portable_status(
+    cfg: Option<&PortableConfig>,
+    target_dir: &Path,
+) -> (PortableModeStatus, Option<String>) {
+    let abort_configured = cfg.is_some_and(|c| {
+        c.read_only_fallback
+            .trim()
+            .eq_ignore_ascii_case("abort")
+    });
+    if abort_configured {
+        let msg = format!(
+            "Portable data directory '{}' is read-only and read_only_fallback = \"abort\" is configured; refusing RAM fallback",
+            target_dir.display()
+        );
+        tracing::error!("{msg}");
+        (PortableModeStatus::PortableReadOnlyAbort, Some(msg))
+    } else {
+        (PortableModeStatus::PortableReadOnlyRam, None)
+    }
 }
 
 static PORTABLE_RUNTIME: OnceLock<RwLock<Option<ResolvedDataDir>>> = OnceLock::new();
@@ -290,20 +409,21 @@ pub fn detect_portable_mode(
         let cfg = toml_path
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|raw| PortableConfig::parse_toml_str(&raw));
-        let mode = if cli_portable_flag || cfg.is_some() {
+        let (mode, fatal_error) = if cli_portable_flag || cfg.is_some() {
             if writable {
-                PortableModeStatus::PortableWritable
+                (PortableModeStatus::PortableWritable, None)
             } else {
-                PortableModeStatus::PortableReadOnlyRam
+                resolve_unwritable_portable_status(cfg.as_ref(), explicit)
             }
         } else {
-            PortableModeStatus::Standard
+            (PortableModeStatus::Standard, None)
         };
         return ResolvedDataDir {
             path: explicit.to_path_buf(),
             mode,
             exe_dir: exe_dir.map(Path::to_path_buf),
             config: cfg,
+            fatal_error,
         };
     }
 
@@ -320,6 +440,7 @@ pub fn detect_portable_mode(
                 },
                 exe_dir: exe_dir.map(Path::to_path_buf),
                 config: None,
+                fatal_error: None,
             };
         }
     }
@@ -339,24 +460,25 @@ pub fn detect_portable_mode(
                 .ok()
                 .map(|raw| PortableConfig::parse_toml_str(&raw))
                 .unwrap_or_default();
-            let rel = Path::new(&cfg.data_dir);
-            let target_dir = if rel.is_absolute() {
-                rel.to_path_buf()
+            let rel_str = if is_safe_portable_rel_data_dir(&cfg.data_dir) {
+                cfg.data_dir.as_str()
             } else {
-                root.join(rel)
+                PORTABLE_DATA_SUBDIR
             };
+            let target_dir = root.join(Path::new(rel_str));
             let writable = probe_dir_writable(&target_dir);
-            let mode = if writable {
-                PortableModeStatus::PortableWritable
+            let (mode, fatal_error) = if writable {
+                (PortableModeStatus::PortableWritable, None)
             } else {
                 // Hard red line (`docs/22` §3.1): NEVER fall back to host %APPDATA% / $HOME!
-                PortableModeStatus::PortableReadOnlyRam
+                resolve_unwritable_portable_status(Some(&cfg), &target_dir)
             };
             return ResolvedDataDir {
                 path: target_dir,
                 mode,
                 exe_dir: Some(root.to_path_buf()),
                 config: Some(cfg),
+                fatal_error,
             };
         }
     }
@@ -366,6 +488,21 @@ pub fn detect_portable_mode(
         mode: PortableModeStatus::Standard,
         exe_dir: exe_dir.map(Path::to_path_buf),
         config: None,
+        fatal_error: None,
+    }
+}
+
+fn apply_portable_runtime_guards(resolved: &ResolvedDataDir) {
+    if resolved.mode.is_portable() {
+        suppress_os_core_dumps();
+    }
+    if resolved
+        .config
+        .as_ref()
+        .is_some_and(|c| c.memory_only_logs)
+        || resolved.mode.is_read_only()
+    {
+        kuku_proto::set_diag_memory_only(true);
     }
 }
 
@@ -383,14 +520,7 @@ pub fn init_portable_runtime(
         compile_portable_default,
         exe_dir.as_deref(),
     );
-    if resolved
-        .config
-        .as_ref()
-        .is_some_and(|c| c.memory_only_logs)
-        || resolved.mode.is_read_only_ram()
-    {
-        kuku_proto::set_diag_memory_only(true);
-    }
+    apply_portable_runtime_guards(&resolved);
     let cell = PORTABLE_RUNTIME.get_or_init(|| RwLock::new(None));
     if let Ok(mut g) = cell.write() {
         *g = Some(resolved.clone());
@@ -407,6 +537,7 @@ pub fn portable_runtime_info() -> ResolvedDataDir {
     }
     let exe_dir = resolve_portable_exe_dir();
     let resolved = detect_portable_mode(None, false, false, exe_dir.as_deref());
+    apply_portable_runtime_guards(&resolved);
     if let Ok(mut g) = cell.write()
         && g.is_none()
     {
@@ -424,7 +555,11 @@ pub fn is_portable_mode() -> bool {
 }
 
 pub fn is_read_only_portable() -> bool {
-    portable_runtime_info().mode.is_read_only_ram()
+    portable_runtime_info().mode.is_read_only()
+}
+
+pub fn portable_fatal_abort_error() -> Option<String> {
+    portable_runtime_info().fatal_error
 }
 
 pub fn portable_config() -> PortableConfig {
@@ -508,7 +643,7 @@ pub fn atomic_write_bytes_with_retry(path: &Path, bytes: &[u8]) -> Result<(), St
 
     let backoffs_ms = [15u64, 30, 60, 90, 120];
     let mut last_err = String::new();
-    for (idx, delay_ms) in backoffs_ms.iter().enumerate() {
+    for delay_ms in backoffs_ms {
         match fs::rename(&tmp_path, path) {
             Ok(()) => {
                 #[cfg(unix)]
@@ -520,13 +655,7 @@ pub fn atomic_write_bytes_with_retry(path: &Path, bytes: &[u8]) -> Result<(), St
             }
             Err(e) => {
                 last_err = e.to_string();
-                if idx + 1 == backoffs_ms.len() {
-                    let _ = fs::remove_file(path);
-                    if fs::rename(&tmp_path, path).is_ok() {
-                        return Ok(());
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(*delay_ms));
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
     }
@@ -580,7 +709,80 @@ mod tests {
         let resolved = detect_portable_mode(None, false, false, Some(&usb));
         assert_eq!(resolved.mode, PortableModeStatus::PortableReadOnlyRam);
         assert_eq!(resolved.path, blocker_file);
+        assert!(resolved.fatal_error.is_none());
 
         let _ = fs::remove_dir_all(&usb);
+    }
+
+    #[test]
+    fn toml_parser_preserves_quoted_hash_and_rejects_unsafe_data_dir() {
+        let toml = r#"
+schema_version = 1
+[portable]
+data_dir = "./kuku#data" # trailing comment
+read_only_fallback = 'abort' # single quotes with comment
+"#;
+        let parsed = PortableConfig::parse_toml_str(toml);
+        assert_eq!(parsed.data_dir, "./kuku#data");
+        assert_eq!(parsed.read_only_fallback, "abort");
+
+        for unsafe_dir in [
+            "/etc/kuku",
+            "../escape",
+            "./sub/../../escape",
+            "C:\\Users\\Alice\\kuku",
+            "\\\\server\\share\\kuku",
+        ] {
+            let bad = format!("data_dir = {unsafe_dir:?}\n");
+            let cfg = PortableConfig::parse_toml_str(&bad);
+            assert_eq!(
+                cfg.data_dir, "./kuku-data",
+                "unsafe data_dir {unsafe_dir} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn portable_read_only_fallback_abort_returns_fatal_status() {
+        let usb = temp_test_dir("ro-abort");
+        let blocker_file = usb.join("blocked-data");
+        fs::write(&blocker_file, b"read-only-blocker").unwrap();
+        let cfg = PortableConfig {
+            data_dir: "./blocked-data".to_owned(),
+            read_only_fallback: "abort".to_owned(),
+            ..PortableConfig::default()
+        };
+        fs::write(usb.join(PORTABLE_CONFIG_FILE), cfg.to_toml_string()).unwrap();
+
+        let resolved = detect_portable_mode(None, false, false, Some(&usb));
+        assert_eq!(resolved.mode, PortableModeStatus::PortableReadOnlyAbort);
+        assert!(resolved.mode.is_read_only());
+        assert!(resolved.mode.is_read_only_abort());
+        assert!(!resolved.mode.is_read_only_ram());
+        assert!(resolved.fatal_error.is_some());
+
+        let _ = fs::remove_dir_all(&usb);
+    }
+
+    #[test]
+    fn atomic_write_bytes_with_retry_replaces_without_premature_delete() {
+        let dir = temp_test_dir("atomic-retry");
+        let target = dir.join("state.bin");
+        atomic_write_bytes_with_retry(&target, b"v1").unwrap();
+        atomic_write_bytes_with_retry(&target, b"v2-updated").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2-updated");
+
+        // Replacing fails when target is an existing directory; temp file must be cleaned up.
+        let dir_target = dir.join("subdir_conflict");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write_bytes_with_retry(&dir_target, b"fail").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned up on failure");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

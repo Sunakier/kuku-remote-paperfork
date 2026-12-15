@@ -662,11 +662,26 @@ pub fn spawn_lan_discovery_responder(
                                     && peer_v4.is_private()
                                     && (!sent_ok || find_primary_physical_egress_v4_if_tun_active().is_some())
                                 {
-                                    for iface in collect_all_physical_lan_ifaces_v4() {
-                                        if iface_matches_target_v4(&iface, peer_v4)
-                                            && let Some(ps) = bind_physical_lan_udp_for_iface(&iface)
+                                    let ifaces = collect_all_physical_lan_ifaces_v4();
+                                    let mut matched_exact = false;
+                                    for iface in &ifaces {
+                                        if iface_matches_target_v4(iface, peer_v4)
+                                            && let Some(ps) = bind_physical_lan_udp_for_iface(iface)
                                         {
                                             let _ = ps.send_to(&json, peer).await;
+                                            matched_exact = true;
+                                        }
+                                    }
+                                    if !matched_exact
+                                        && let Some(peer_class) = rfc1918_campus_class_id(peer_v4)
+                                        && find_local_virtual_nic_bind_v4(peer_v4).is_none()
+                                    {
+                                        for iface in &ifaces {
+                                            if rfc1918_campus_class_id(iface.ip) == Some(peer_class)
+                                                && let Some(ps) = bind_physical_lan_udp_for_iface(iface)
+                                            {
+                                                let _ = ps.send_to(&json, peer).await;
+                                            }
                                         }
                                     }
                                 }
@@ -843,10 +858,56 @@ async fn emit_lan_discovery_probe_wave(
     }
 }
 
-/// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, and live OS ARP
-/// neighbors on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique responding `KuKuVM` hosts
-/// and `kuku-remote` agents within `timeout_ms`.
-pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<DiscoveredPeer> {
+pub(crate) fn extract_lan_unicast_hint_v4s(
+    unicast_hints: &[String],
+    tun_active: bool,
+) -> Vec<std::net::Ipv4Addr> {
+    let mut hint_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
+    for raw in unicast_hints {
+        let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
+        if stripped.is_empty() {
+            continue;
+        }
+        let ip_opt = if let Ok(sa) = stripped.parse::<SocketAddr>() {
+            Some(sa.ip())
+        } else if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+            Some(ip)
+        } else if let Some((host, _)) = stripped.rsplit_once(':')
+            && !host.contains(':')
+        {
+            host.trim().parse::<std::net::IpAddr>().ok()
+        } else {
+            None
+        };
+        let Some(ip) = ip_opt else {
+            continue;
+        };
+        if let std::net::IpAddr::V4(v4) = ip.to_canonical()
+            && !v4.is_loopback()
+            && !v4.is_link_local()
+            && !v4.is_unspecified()
+            && !(tun_active && is_clash_or_singbox_tun_ipv4(v4))
+            && (v4.is_private() || is_cgnat_or_sdwan_ipv4(v4))
+            && !hint_v4s.contains(&v4)
+        {
+            hint_v4s.push(v4);
+            if hint_v4s.len() >= 32 {
+                break;
+            }
+        }
+    }
+    hint_v4s
+}
+
+/// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, live OS ARP
+/// neighbors, and optional unicast LAN/CGNAT `unicast_hints` (for cross-subnet routed campus LANs
+/// such as `10.0.x.x <-> 10.1.x.x`) on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique
+/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`.
+pub async fn scan_lan_peers_with_hints(
+    discovery_port: u16,
+    timeout_ms: u64,
+    unicast_hints: &[String],
+) -> Vec<DiscoveredPeer> {
     let port = if discovery_port == 0 {
         DEFAULT_DISCOVERY_UDP_PORT
     } else {
@@ -860,9 +921,10 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
+    let hint_v4s = extract_lan_unicast_hint_v4s(unicast_hints, is_any_tun_adapter_active());
     let ports = [port, port.saturating_add(1)];
 
-    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &[], &arp_neighbors).await;
+    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors).await;
 
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
     let clamped_ms = timeout_ms.clamp(80, 3_000);
@@ -883,7 +945,8 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
             && now >= sw
         {
             second_wave_at = None;
-            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &[], &arp_neighbors).await;
+            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors)
+                .await;
         }
         let wait_until = match second_wave_at {
             Some(sw) if sw < deadline => sw,
@@ -929,6 +992,13 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     let mut out: Vec<DiscoveredPeer> = by_host_id.into_values().collect();
     out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
     out
+}
+
+/// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, and live OS ARP
+/// neighbors on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique responding `KuKuVM` hosts
+/// and `kuku-remote` agents within `timeout_ms`.
+pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_hints(discovery_port, timeout_ms, &[]).await
 }
 
 /// Ultra-fast (`1–4ms` on Wi-Fi/Ethernet) targeted multi-NIC LAN discovery probe for `target_device_id`.
@@ -3221,14 +3291,432 @@ pub(crate) fn is_local_socket_peer(peer: IpAddr, local: Option<IpAddr>) -> bool 
         return true;
     }
     match peer {
-        IpAddr::V4(v4) => find_local_physical_lan_bind_v4(v4)
-            .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip))),
+        IpAddr::V4(v4) => {
+            if find_local_physical_lan_bind_v4(v4)
+                .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip)))
+            {
+                return true;
+            }
+            if let Some(peer_class) = rfc1918_campus_class_id(v4)
+                && !is_cgnat_or_sdwan_ipv4(v4)
+                && !(is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
+                && find_local_virtual_nic_bind_v4(v4).is_none()
+            {
+                return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
+                    rfc1918_campus_class_id(iface.ip) == Some(peer_class)
+                        && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
+                });
+            }
+            false
+        }
         IpAddr::V6(v6) => {
             let source_matches = local.is_none_or(|src| {
                 matches!(src, IpAddr::V6(ip) if ip.octets()[..8] == v6.octets()[..8])
             });
             is_ipv6_on_local_lan(v6) && (v6.is_unicast_link_local() || source_matches)
         }
+    }
+}
+
+/// Structured physical network adapter metadata for host-side Wake-on-LAN configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalNicWolCandidate {
+    pub id: String,
+    pub display_name: String,
+    pub mac: String,
+    pub ipv4: Option<String>,
+    pub broadcast_addr: Option<String>,
+    pub is_wireless: bool,
+    pub is_up: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_physical_wol_candidates() -> Vec<PhysicalNicWolCandidate> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_IEEE80211, IF_TYPE_IEEE8023AD_LAG,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IF_TYPE_ETHERNET,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
+
+    let mut out = Vec::new();
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32 * 1024;
+    let mut aligned: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
+    unsafe {
+        let mut rc = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &mut buf_len,
+        );
+        if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 && buf_len <= 4 * 1024 * 1024 {
+            aligned.resize((buf_len as usize).div_ceil(8), 0);
+            rc = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            );
+        }
+        if rc != 0 {
+            return out;
+        }
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH =
+            aligned.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let mut ad_guard = 0usize;
+        while !cur.is_null() && ad_guard < 128 {
+            ad_guard += 1;
+            let ad = &*cur;
+            let is_hw_type = matches!(
+                ad.IfType,
+                MIB_IF_TYPE_ETHERNET | IF_TYPE_IEEE80211 | IF_TYPE_IEEE8023AD_LAG
+            );
+            let desc_orig = pwstr_to_string_lossy(ad.Description);
+            let friendly_orig = pwstr_to_string_lossy(ad.FriendlyName);
+            let desc = desc_orig.to_ascii_lowercase();
+            let friendly = friendly_orig.to_ascii_lowercase();
+            let (is_virtual, is_tun_proxy) =
+                classify_windows_adapter_names(is_hw_type, &desc, &friendly);
+            if is_hw_type && !is_virtual && !is_tun_proxy {
+                let mac_slice = &ad.PhysicalAddress[..ad.PhysicalAddressLength.min(8) as usize];
+                if mac_slice.len() == 6 {
+                    let mac_bytes = [
+                        mac_slice[0],
+                        mac_slice[1],
+                        mac_slice[2],
+                        mac_slice[3],
+                        mac_slice[4],
+                        mac_slice[5],
+                    ];
+                    let formatted = kuku_proto::cloud::format_wol_mac(mac_bytes);
+                    if kuku_proto::cloud::parse_unicast_wol_mac(&formatted).is_some()
+                        && !out.iter().any(|c: &PhysicalNicWolCandidate| c.mac == formatted)
+                    {
+                        let mut ipv4 = None;
+                        let mut broadcast_addr = None;
+                        let mut uni = ad.FirstUnicastAddress.cast_const();
+                        let mut uni_guard = 0usize;
+                        while !uni.is_null() && uni_guard < 64 {
+                            uni_guard += 1;
+                            let u = &*uni;
+                            let sa_ptr = u.Address.lpSockaddr;
+                            if !sa_ptr.is_null()
+                                && (*sa_ptr).sa_family == AF_INET
+                                && u.Address.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32
+                            {
+                                let sin = &*(sa_ptr as *const SOCKADDR_IN);
+                                let ip = std::net::Ipv4Addr::from(u32::from_be(
+                                    sin.sin_addr.S_un.S_addr,
+                                ));
+                                if is_usable_lan_ipv4(ip) && !is_cgnat_or_sdwan_ipv4(ip) {
+                                    let mask_raw = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
+                                    let mask = if u32::from(mask_raw) == 0 {
+                                        std::net::Ipv4Addr::new(255, 255, 255, 0)
+                                    } else {
+                                        mask_raw
+                                    };
+                                    ipv4 = Some(ip.to_string());
+                                    if u32::from(mask) != 0xFFFF_FFFF {
+                                        let bcast = std::net::Ipv4Addr::from(
+                                            u32::from(ip) | !u32::from(mask),
+                                        );
+                                        if !bcast.is_unspecified() && bcast != ip {
+                                            broadcast_addr = Some(bcast.to_string());
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            uni = u.Next.cast_const();
+                        }
+                        let id = if friendly_orig.trim().is_empty() {
+                            desc_orig.trim().to_owned()
+                        } else {
+                            friendly_orig.trim().to_owned()
+                        };
+                        let display_name = if desc_orig.trim().is_empty()
+                            || desc_orig.trim().eq_ignore_ascii_case(&id)
+                        {
+                            id.clone()
+                        } else {
+                            format!("{id} ({})", desc_orig.trim())
+                        };
+                        out.push(PhysicalNicWolCandidate {
+                            id,
+                            display_name,
+                            mac: formatted,
+                            ipv4,
+                            broadcast_addr,
+                            is_wireless: ad.IfType == IF_TYPE_IEEE80211,
+                            is_up: ad.OperStatus == IfOperStatusUp,
+                        });
+                    }
+                }
+            }
+            cur = ad.Next.cast_const();
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_hardware_ports_map(
+    stdout: &str,
+) -> std::collections::HashMap<String, (String, bool)> {
+    let mut map = std::collections::HashMap::new();
+    let mut cur_port: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Hardware Port:") {
+            cur_port = Some(rest.trim().to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("Device:") {
+            let dev = rest.trim().to_owned();
+            if !dev.is_empty() {
+                let port_name = cur_port.clone().unwrap_or_else(|| dev.clone());
+                let lower = port_name.to_ascii_lowercase();
+                let is_wireless = lower.contains("wi-fi")
+                    || lower.contains("wifi")
+                    || lower.contains("airport")
+                    || lower.contains("wireless");
+                map.insert(dev, (port_name, is_wireless));
+            }
+        }
+    }
+    map
+}
+
+/// Enumerates physical hardware network interfaces with MAC & LAN IPv4/broadcast metadata for
+/// controlled-host Wake-on-LAN configuration.
+pub fn collect_physical_nic_wol_candidates() -> Vec<PhysicalNicWolCandidate> {
+    #[cfg(target_os = "windows")]
+    {
+        collect_windows_physical_wol_candidates()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        let hw_ports = std::process::Command::new("networksetup")
+            .arg("-listallhardwareports")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_macos_hardware_ports_map(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+
+        let (v4_entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        let mut v4_by_iface: std::collections::HashMap<String, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        for e in v4_entries {
+            if !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_tun_proxy_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && is_usable_lan_ipv4(e.ip)
+                && !is_cgnat_or_sdwan_ipv4(e.ip)
+            {
+                let mask = if u32::from(e.mask) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    e.mask
+                };
+                let bcast = if u32::from(mask) != 0xFFFF_FFFF {
+                    let b = std::net::Ipv4Addr::from(u32::from(e.ip) | !u32::from(mask));
+                    (!b.is_unspecified() && b != e.ip).then(|| b.to_string())
+                } else {
+                    None
+                };
+                v4_by_iface.entry(e.name).or_insert((e.ip.to_string(), bcast));
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        unsafe {
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    let flags = ifa.ifa_flags as i32;
+                    let is_up = (flags & libc::IFF_UP) != 0;
+                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+                    if !is_loopback && !is_p2p && !ifa.ifa_addr.is_null() {
+                        let name = if ifa.ifa_name.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                        };
+                        let lower = name.to_ascii_lowercase();
+                        let skip_name = name.is_empty()
+                            || is_tun_proxy_unix_iface_name(&name)
+                            || is_virtual_unix_iface_name(&name)
+                            || is_mobile_cellular_unix_iface_name(&name)
+                            || lower.starts_with("bridge")
+                            || lower.starts_with("awdl")
+                            || lower.starts_with("llw")
+                            || lower.starts_with("utun")
+                            || lower.starts_with("ap");
+                        if !skip_name && (*ifa.ifa_addr).sa_family as i32 == libc::AF_LINK {
+                            let sa_u8 = ifa.ifa_addr.cast::<u8>();
+                            let sdl_len = *sa_u8 as usize;
+                            if sdl_len >= 8 {
+                                let hdr = std::slice::from_raw_parts(sa_u8, 8);
+                                let sdl_nlen = hdr[5] as usize;
+                                let sdl_alen = hdr[6] as usize;
+                                let mac_start = 8usize.saturating_add(sdl_nlen);
+                                let mac_end = mac_start.saturating_add(sdl_alen);
+                                if sdl_alen == 6 && sdl_len >= mac_end {
+                                    let sa_bytes = std::slice::from_raw_parts(sa_u8, sdl_len);
+                                    let mut mac = [0u8; 6];
+                                    mac.copy_from_slice(&sa_bytes[mac_start..mac_end]);
+                                    let formatted = kuku_proto::cloud::format_wol_mac(mac);
+                                    if kuku_proto::cloud::parse_unicast_wol_mac(&formatted).is_some()
+                                        && !out
+                                            .iter()
+                                            .any(|c: &PhysicalNicWolCandidate| c.mac == formatted)
+                                    {
+                                        let (port_label, is_wireless) = hw_ports
+                                            .get(&name)
+                                            .cloned()
+                                            .unwrap_or_else(|| (name.clone(), false));
+                                        let (ipv4, broadcast_addr) = v4_by_iface
+                                            .get(&name)
+                                            .cloned()
+                                            .map(|(ip, b)| (Some(ip), b))
+                                            .unwrap_or((None, None));
+                                        let display_name = if port_label == name {
+                                            name.clone()
+                                        } else {
+                                            format!("{port_label} ({name})")
+                                        };
+                                        out.push(PhysicalNicWolCandidate {
+                                            id: name,
+                                            display_name,
+                                            mac: formatted,
+                                            ipv4,
+                                            broadcast_addr,
+                                            is_wireless,
+                                            is_up,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_up
+                .cmp(&a.is_up)
+                .then_with(|| a.is_wireless.cmp(&b.is_wireless))
+                .then_with(|| b.ipv4.is_some().cmp(&a.ipv4.is_some()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (v4_entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        let mut v4_by_iface: std::collections::HashMap<String, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        for e in v4_entries {
+            if !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_tun_proxy_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && is_usable_lan_ipv4(e.ip)
+                && !is_cgnat_or_sdwan_ipv4(e.ip)
+            {
+                let mask = if u32::from(e.mask) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    e.mask
+                };
+                let bcast = if u32::from(mask) != 0xFFFF_FFFF {
+                    let b = std::net::Ipv4Addr::from(u32::from(e.ip) | !u32::from(mask));
+                    (!b.is_unspecified() && b != e.ip).then(|| b.to_string())
+                } else {
+                    None
+                };
+                v4_by_iface.entry(e.name).or_insert((e.ip.to_string(), bcast));
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.is_empty()
+                    || name == "lo"
+                    || is_virtual_unix_iface_name(&name)
+                    || is_tun_proxy_unix_iface_name(&name)
+                    || is_mobile_cellular_unix_iface_name(&name)
+                {
+                    continue;
+                }
+                let base = ent.path();
+                let is_ether_type = std::fs::read_to_string(base.join("type"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
+                if !is_ether_type || !base.join("device").exists() {
+                    continue;
+                }
+                let Ok(addr_txt) = std::fs::read_to_string(base.join("address")) else {
+                    continue;
+                };
+                let Some(parsed) = kuku_proto::cloud::parse_unicast_wol_mac(addr_txt.trim()) else {
+                    continue;
+                };
+                let formatted = kuku_proto::cloud::format_wol_mac(parsed);
+                if out
+                    .iter()
+                    .any(|c: &PhysicalNicWolCandidate| c.mac == formatted)
+                {
+                    continue;
+                }
+                let is_up = std::fs::read_to_string(base.join("operstate"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("up"))
+                    .unwrap_or(false);
+                let is_wireless =
+                    base.join("wireless").exists() || base.join("phy80211").exists();
+                let (ipv4, broadcast_addr) = v4_by_iface
+                    .get(&name)
+                    .cloned()
+                    .map(|(ip, b)| (Some(ip), b))
+                    .unwrap_or((None, None));
+                out.push(PhysicalNicWolCandidate {
+                    id: name.clone(),
+                    display_name: name,
+                    mac: formatted,
+                    ipv4,
+                    broadcast_addr,
+                    is_wireless,
+                    is_up,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_up
+                .cmp(&a.is_up)
+                .then_with(|| a.is_wireless.cmp(&b.is_wireless))
+                .then_with(|| b.ipv4.is_some().cmp(&a.ipv4.is_some()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
     }
 }
 
@@ -4091,6 +4579,32 @@ mod tests {
         assert_eq!(
             &buf[..n],
             &kuku_proto::cloud::build_wol_magic_packet([0xA4, 0xBB, 0x6D, 0x12, 0x34, 0x56])
+        );
+    }
+
+    #[test]
+    fn extract_lan_unicast_hint_v4s_keeps_private_and_cgnat_and_filters_tun_wan() {
+        let hints = vec![
+            "10.0.12.34:17580".to_owned(),
+            "udp://10.1.8.9:17582".to_owned(),
+            "100.64.5.6:17580".to_owned(),
+            "192.168.10.22".to_owned(),
+            "10.0.12.34:17582".to_owned(), // duplicate IP
+            "127.0.0.1:17580".to_owned(),
+            "198.18.0.5:17580".to_owned(),
+            "172.19.0.1:17580".to_owned(),
+            "1.1.1.1:17580".to_owned(),
+            "peer:123456789".to_owned(),
+        ];
+        let extracted = extract_lan_unicast_hint_v4s(&hints, true);
+        assert_eq!(
+            extracted,
+            vec![
+                Ipv4Addr::new(10, 0, 12, 34),
+                Ipv4Addr::new(10, 1, 8, 9),
+                Ipv4Addr::new(100, 64, 5, 6),
+                Ipv4Addr::new(192, 168, 10, 22),
+            ]
         );
     }
 }

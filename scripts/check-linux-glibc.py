@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""ELF32/ELF64 Dynamic Library & GLIBC/GLIBCXX Symbol Version Auditor for Legacy Domestic Linux.
+"""ELF32/ELF64 Dynamic Library & GLIBC/GLIBCXX/CXXABI Symbol Version Auditor for Legacy Domestic Linux.
 
-Verifies that a built Linux binary (x86_64 or aarch64) has zero GTK / WebKitGTK
-dependencies and requires only GLIBC / GLIBCXX symbol versions compatible with
-Kylin V10 SP1 / UOS / Ubuntu 20.04 (default max: GLIBC_2.31, GLIBCXX_3.4.28).
+Verifies that a built Linux binary (x86_64 or aarch64) has zero GTK / WebKitGTK / OpenSSL
+dependencies and requires only GLIBC / GLIBCXX / CXXABI symbol versions compatible with
+UOS 20 / Kylin V10 SP1 / Debian 10 (default max: GLIBC_2.28, GLIBCXX_3.4.25, CXXABI_1.3.11).
 """
 
 import argparse
@@ -20,9 +20,11 @@ FORBIDDEN_DT_NEEDED = (
     "libgtk-4",
     "libayatana-appindicator",
     "libappindicator3",
+    "libssl",
+    "libcrypto",
 )
 
-VERSION_RE = re.compile(r"^(GLIBC|GLIBCXX)_([0-9]+(?:\.[0-9]+)+)$")
+VERSION_RE = re.compile(r"^(GLIBC|GLIBCXX|CXXABI)_([0-9]+(?:\.[0-9]+)+)$")
 
 
 def parse_ver_tuple(ver_str: str) -> Tuple[int, ...]:
@@ -159,13 +161,14 @@ def parse_elf_audit(data: bytes) -> Tuple[int, int, List[str], Dict[str, List[st
 
 
 def audit_elf(
-    path: Path, max_glibc: str, max_glibcxx: str, verbose: bool
+    path: Path, max_glibc: str, max_glibcxx: str, max_cxxabi: str, verbose: bool
 ) -> Tuple[bool, List[str]]:
     data = path.read_bytes()
     ei_class, e_machine, needed, verneed_by_lib = parse_elf_audit(data)
 
     max_glibc_t = parse_ver_tuple(max_glibc)
     max_glibcxx_t = parse_ver_tuple(max_glibcxx)
+    max_cxxabi_t = parse_ver_tuple(max_cxxabi)
 
     arch_label = {62: "x86_64", 183: "aarch64", 3: "x86", 40: "arm"}.get(
         e_machine, f"machine({e_machine})"
@@ -186,6 +189,7 @@ def audit_elf(
 
     max_found_glibc: Optional[Tuple[int, ...]] = None
     max_found_glibcxx: Optional[Tuple[int, ...]] = None
+    max_found_cxxabi: Optional[Tuple[int, ...]] = None
 
     for lib, vers in verneed_by_lib.items():
         if verbose:
@@ -210,12 +214,19 @@ def audit_elf(
                     max_found_glibcxx = vt
                 if vt > max_glibcxx_t:
                     failures.append(f"{lib} requires {v} (> max GLIBCXX_{max_glibcxx})")
+            elif prefix == "CXXABI":
+                if max_found_cxxabi is None or vt > max_found_cxxabi:
+                    max_found_cxxabi = vt
+                if vt > max_cxxabi_t:
+                    failures.append(f"{lib} requires {v} (> max CXXABI_{max_cxxabi})")
 
     glibc_str = ".".join(str(x) for x in max_found_glibc) if max_found_glibc else "none"
     glibcxx_str = ".".join(str(x) for x in max_found_glibcxx) if max_found_glibcxx else "none"
+    cxxabi_str = ".".join(str(x) for x in max_found_cxxabi) if max_found_cxxabi else "none"
     print(
         f"Summary    : max GLIBC={glibc_str} (limit {max_glibc}), "
         f"max GLIBCXX={glibcxx_str} (limit {max_glibcxx}), "
+        f"max CXXABI={cxxabi_str} (limit {max_cxxabi}), "
         f"DT_NEEDED={len(needed)}"
     )
 
@@ -223,10 +234,13 @@ def audit_elf(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Audit Linux ELF for <= glibc 2.31 & zero WebKitGTK")
+    ap = argparse.ArgumentParser(
+        description="Audit Linux ELF for <= glibc 2.28 / GLIBCXX 3.4.25 / CXXABI 1.3.11 & zero WebKitGTK/OpenSSL"
+    )
     ap.add_argument("binary", type=Path, help="Path to ELF executable or shared library")
-    ap.add_argument("--max-glibc", default="2.31", help="Max allowed GLIBC_* version (default: 2.31)")
-    ap.add_argument("--max-glibcxx", default="3.4.28", help="Max allowed GLIBCXX_* version (default: 3.4.28)")
+    ap.add_argument("--max-glibc", default="2.28", help="Max allowed GLIBC_* version (default: 2.28)")
+    ap.add_argument("--max-glibcxx", default="3.4.25", help="Max allowed GLIBCXX_* version (default: 3.4.25)")
+    ap.add_argument("--max-cxxabi", default="1.3.11", help="Max allowed CXXABI_* version (default: 1.3.11)")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print DT_NEEDED and VERNEED details")
     args = ap.parse_args()
 
@@ -235,7 +249,7 @@ def main() -> int:
         return 2
 
     try:
-        ok, failures = audit_elf(args.binary, args.max_glibc, args.max_glibcxx, args.verbose)
+        ok, failures = audit_elf(args.binary, args.max_glibc, args.max_glibcxx, args.max_cxxabi, args.verbose)
     except Exception as exc:
         print(f"ERROR: Failed to parse ELF {args.binary}: {exc}", file=sys.stderr)
         return 2
@@ -246,7 +260,10 @@ def main() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
 
-    print(f"PASS: {args.binary} satisfies <= GLIBC_{args.max_glibc}, <= GLIBCXX_{args.max_glibcxx}, and zero GTK/WebKitGTK.")
+    print(
+        f"PASS: {args.binary} satisfies <= GLIBC_{args.max_glibc}, <= GLIBCXX_{args.max_glibcxx}, "
+        f"<= CXXABI_{args.max_cxxabi}, and zero GTK/WebKitGTK/OpenSSL."
+    )
     return 0
 
 

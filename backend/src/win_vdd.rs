@@ -1981,13 +1981,22 @@ mod imp {
         }
 
         let fetch_async = async {
-            let client = reqwest::Client::builder()
+            let proxy_mode = kuku_remote::system_proxy::current_user_proxy_settings().mode;
+            let mut builder = reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(8))
                 .timeout(std::time::Duration::from_secs(25))
                 .user_agent(format!(
                     "KuKuRemote/{}",
                     kuku_proto::native_build_version()
-                ))
+                ));
+            if proxy_mode == kuku_remote::system_proxy::NetworkProxyMode::Direct {
+                builder = builder.no_proxy();
+            } else {
+                builder = builder.proxy(reqwest::Proxy::custom(
+                    kuku_remote::system_proxy::resolve_http_proxy_for_url,
+                ));
+            }
+            let client = builder
                 .build()
                 .map_err(|e| format!("HTTP client init failed: {e}"))?;
 

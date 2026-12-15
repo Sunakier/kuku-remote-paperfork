@@ -391,6 +391,62 @@ impl AsyncWrite for UdpReliableStream {
         Poll::Ready(Ok(room))
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let total_input: usize = bufs.iter().map(|b| b.len()).sum();
+        if total_input == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let Ok(mut g) = self.io.lock() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "UDP stream lock poisoned",
+            )));
+        };
+        if let Some(ref msg) = g.error {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                msg.clone(),
+            )));
+        }
+        if g.closed || g.local_fin {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "UDP stream closed",
+            )));
+        }
+        if g.tx_buf.len() >= MAX_TX_BUF_BYTES {
+            g.write_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let mut remaining_room = MAX_TX_BUF_BYTES - g.tx_buf.len();
+        let mut written = 0usize;
+        for slice in bufs {
+            if remaining_room == 0 {
+                break;
+            }
+            if slice.is_empty() {
+                continue;
+            }
+            let take = remaining_room.min(slice.len());
+            g.tx_buf.extend(&slice[..take]);
+            written += take;
+            remaining_room -= take;
+        }
+        drop(g);
+        if written > 0 {
+            self.driver_wake.notify_one();
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.driver_wake.notify_one();
         Poll::Ready(Ok(()))

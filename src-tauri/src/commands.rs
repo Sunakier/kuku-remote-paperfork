@@ -13,8 +13,8 @@ use kuku_remote::{
     CloudClient, CreatedShortcutArtifact, KrpRemoteClient, OFFICIAL_RELAY_OVERRIDE_ID,
     RemoteShortcutRequest, SELF_HOSTED_FALLBACK_CONSENT_PREFIX, base64_encode,
     build_ios_webclip_html, connect_self_hosted_room_relay_only, create_native_remote_shortcut,
-    list_private_node_peers, load_self_hosted_relays, load_standby_self_hosted,
-    probe_direct_p2p_only_with_self_hosted, scan_lan_peers, smart_connect_mesh_node as core_smart_connect,
+    list_private_node_peers, load_standby_self_hosted,
+    probe_direct_p2p_only_with_self_hosted, smart_connect_mesh_node as core_smart_connect,
     smart_connect_mesh_node_with_options as core_smart_connect_with_options,
     smart_connect_self_hosted_peer,
 };
@@ -27,7 +27,7 @@ use crate::{
     ConnectedHostView, LocalPackagePreview, RemoteAppState, RemoteInstallOutcome,
     SavedHostBookmark, StageTabDropActionResult, StageTabDropProbeResult, StageWindowSummary,
     StageWindowTabsPayload, active_apk_flavor, close_remote_windows_for_host, current_os_label,
-    get_client, save_bookmarks, spawn_settings_window, spawn_standalone_remote_window,
+    get_client, spawn_settings_window, spawn_standalone_remote_window,
     spawn_vm_remote_window,
 };
 #[cfg(not(mobile))]
@@ -269,6 +269,7 @@ fn emit_hosts_transport_updated(
             "transport_kind": client.transport_kind,
             "is_lan": direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
             "direct_network": direct_network,
+            "effective_encryption_mode": client.effective_encryption_mode,
             "addr": client.addr,
             "promoted_from": promoted_from,
         }),
@@ -488,19 +489,22 @@ pub(crate) fn sync_remote_host_identities_tick(
                 }
             }
         }
-        if let Ok(mut bms) = state.bookmarks.write() {
-            let mut bm_dirty = false;
+        let bm_dirty = if let Ok(mut bms) = state.bookmarks.write() {
+            let mut dirty = false;
             for bm in bms.iter_mut() {
                 if let Some(next_name) = name_updates.get(&bm.host_id)
                     && bm.host_name != *next_name
                 {
                     bm.host_name = next_name.clone();
-                    bm_dirty = true;
+                    dirty = true;
                 }
             }
-            if bm_dirty {
-                save_bookmarks(&state.data_dir, &bms);
-            }
+            dirty
+        } else {
+            false
+        };
+        if bm_dirty {
+            let _ = kuku_remote_backend::persist_bookmarks_in_state(state);
         }
     }
 
@@ -633,16 +637,18 @@ fn purge_device_from_local_caches(state: &RemoteAppState, target_device_id: &str
     {
         handle.remove_cached_node(target_device_id);
     }
-    let cache_path = state.data_dir.join("mesh_peers_cache.json");
-    if let Ok(raw) = std::fs::read(&cache_path)
-        && let Ok(mut cached) = serde_json::from_slice::<Vec<MeshNodeSummary>>(&raw)
-    {
-        let before = cached.len();
-        cached.retain(|n| n.device_id != target_device_id);
-        if cached.len() != before
-            && let Ok(bytes) = serde_json::to_vec(&cached)
+    if !kuku_remote::portable::is_portable_mode() && !kuku_remote::portable::is_read_only_portable() {
+        let cache_path = state.data_dir.join("mesh_peers_cache.json");
+        if let Ok(raw) = std::fs::read(&cache_path)
+            && let Ok(mut cached) = serde_json::from_slice::<Vec<MeshNodeSummary>>(&raw)
         {
-            let _ = std::fs::write(&cache_path, bytes);
+            let before = cached.len();
+            cached.retain(|n| n.device_id != target_device_id);
+            if cached.len() != before
+                && let Ok(bytes) = serde_json::to_vec(&cached)
+            {
+                let _ = std::fs::write(&cache_path, bytes);
+            }
         }
     }
 }
@@ -1468,6 +1474,83 @@ pub async fn list_private_cloud_peers(
     Box::pin(kuku_remote_backend::ops::list_private_cloud_peers(&state)).await
 }
 
+fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
+    let mut hints: Vec<String> = Vec::new();
+    let mut push_hint = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !hints.iter().any(|h| h == trimmed) {
+            hints.push(trimmed.to_owned());
+        }
+    };
+    if let Ok(bms) = state.bookmarks.read() {
+        for b in bms.iter() {
+            push_hint(&b.addr);
+        }
+    }
+    if let Ok(clients) = state.clients.lock() {
+        for c in clients.values() {
+            push_hint(&c.addr);
+        }
+    }
+    if let Ok(leases) = state.authorized_leases.read() {
+        for l in leases.values() {
+            if let Some(ref addr) = l.direct_addr {
+                push_hint(addr);
+            }
+            if let Some(ref node) = l.mesh_node {
+                for addr in &node.lan_addrs {
+                    push_hint(addr);
+                }
+            }
+        }
+    }
+    if let Ok(ch) = state.cloud_handle.lock()
+        && let Some(ref handle) = *ch
+    {
+        let (_, nodes) = handle.latest_nodes();
+        for node in &nodes {
+            for addr in &node.lan_addrs {
+                push_hint(addr);
+            }
+        }
+    }
+    let sh_cfg_opt = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(cfg) = sh_cfg_opt
+        && let Some(peers) =
+            kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
+    {
+        for peer in &peers {
+            for addr in &peer.lan_addrs {
+                push_hint(addr);
+            }
+        }
+    }
+    hints
+}
+
+fn format_bookmark_addr_for_connection(
+    transport_kind: TransportPathKind,
+    client_addr: &str,
+    effective_code: &str,
+) -> String {
+    let trimmed = client_addr.trim();
+    if transport_kind == TransportPathKind::DirectP2p
+        && !trimmed.is_empty()
+        && !trimmed.starts_with("ws")
+        && !trimmed.starts_with("peer:")
+    {
+        trimmed.to_owned()
+    } else if !effective_code.is_empty() {
+        format!("peer:{effective_code}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[tauri::command]
 pub async fn connect_private_cloud_peer_id(
     peer_id: String,
@@ -1581,7 +1664,18 @@ async fn connect_private_cloud_peer_id_inner(
         if let Ok(mut matched) = cloud_client.resolve_mesh_peer(&c_tok, lookup_key).await {
             if matched.lan_addrs.is_empty() {
                 // Probe local LAN beacons in case the partner device is on the same Wi-Fi/LAN!
-                let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 260).await;
+                let mut hints = collect_known_lan_unicast_hints(&state);
+                for a in &matched.lan_addrs {
+                    if !hints.contains(a) {
+                        hints.push(a.clone());
+                    }
+                }
+                let lan_peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+                    DEFAULT_DISCOVERY_UDP_PORT,
+                    260,
+                    &hints,
+                )
+                .await;
                 for p in lan_peers {
                     if p.beacon.host_id == matched.device_id {
                         matched.lan_addrs.push(p.addr);
@@ -1616,11 +1710,33 @@ async fn connect_private_cloud_peer_id_inner(
                 transport_kind,
                 client.cached_policy(),
             );
+            let effective_code = if clean_code.is_empty() {
+                kuku_proto::derive_peer_code(&client.host_id)
+            } else {
+                clean_code.clone()
+            };
+            let bm_addr = format_bookmark_addr_for_connection(
+                transport_kind,
+                &client.addr,
+                &effective_code,
+            );
+            let bm_pin = (!client.trusted_device_enrolled)
+                .then_some(pin_opt.as_deref())
+                .flatten();
+            kuku_remote_backend::ops::record_connected_host_bookmark(
+                &state,
+                &client.host_id,
+                &view.host_name,
+                &bm_addr,
+                Some(&effective_code),
+                bm_pin,
+                client.host_identity_pubkey_hex.as_deref(),
+            );
             state.record_authorized_session_lease(
                 &client,
                 None,
                 Some(matched),
-                (!clean_code.is_empty()).then(|| clean_code.clone()),
+                (!effective_code.is_empty()).then_some(effective_code),
                 pin_opt.as_deref(),
             );
             if let Some(ref mut p) = pin_opt {
@@ -1631,7 +1747,13 @@ async fn connect_private_cloud_peer_id_inner(
             return Ok(view);
         } else if sh_cfg_opt.is_none() {
             // Try pure LAN discovery by 9-digit peer code before reporting not found!
-            let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 500).await;
+            let hints = collect_known_lan_unicast_hints(&state);
+            let lan_peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+                DEFAULT_DISCOVERY_UDP_PORT,
+                500,
+                &hints,
+            )
+            .await;
             if let Some(p) = lan_peers.into_iter().find(|p| {
                 (!clean_code.is_empty()
                     && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
@@ -1653,11 +1775,28 @@ async fn connect_private_cloud_peer_id_inner(
                     TransportPathKind::DirectP2p,
                     client.cached_policy(),
                 );
+                let effective_code = if clean_code.is_empty() {
+                    kuku_proto::derive_peer_code(&client.host_id)
+                } else {
+                    clean_code.clone()
+                };
+                let bm_pin = (!client.trusted_device_enrolled)
+                    .then_some(pin_opt.as_deref())
+                    .flatten();
+                kuku_remote_backend::ops::record_connected_host_bookmark(
+                    &state,
+                    &client.host_id,
+                    &view.host_name,
+                    &p.addr,
+                    Some(&effective_code),
+                    bm_pin,
+                    client.host_identity_pubkey_hex.as_deref(),
+                );
                 state.record_authorized_session_lease(
                     &client,
                     Some(p.addr),
                     None,
-                    (!clean_code.is_empty()).then(|| clean_code.clone()),
+                    (!effective_code.is_empty()).then_some(effective_code),
                     pin_opt.as_deref(),
                 );
                 if let Some(ref mut p_str) = pin_opt {
@@ -1678,7 +1817,13 @@ async fn connect_private_cloud_peer_id_inner(
 
     // 2. Self-Hosted Private Cloud (if configured), or pure offline LAN Peer-ID discovery!
     let Some(cfg) = sh_cfg_opt else {
-        let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 600).await;
+        let hints = collect_known_lan_unicast_hints(&state);
+        let lan_peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+            DEFAULT_DISCOVERY_UDP_PORT,
+            600,
+            &hints,
+        )
+        .await;
         if let Some(p) = lan_peers.into_iter().find(|p| {
             (!clean_code.is_empty()
                 && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
@@ -1700,11 +1845,28 @@ async fn connect_private_cloud_peer_id_inner(
                 TransportPathKind::DirectP2p,
                 client.cached_policy(),
             );
+            let effective_code = if clean_code.is_empty() {
+                kuku_proto::derive_peer_code(&client.host_id)
+            } else {
+                clean_code.clone()
+            };
+            let bm_pin = (!client.trusted_device_enrolled)
+                .then_some(pin_opt.as_deref())
+                .flatten();
+            kuku_remote_backend::ops::record_connected_host_bookmark(
+                &state,
+                &client.host_id,
+                &view.host_name,
+                &p.addr,
+                Some(&effective_code),
+                bm_pin,
+                client.host_identity_pubkey_hex.as_deref(),
+            );
             state.record_authorized_session_lease(
                 &client,
                 Some(p.addr),
                 None,
-                (!clean_code.is_empty()).then(|| clean_code.clone()),
+                (!effective_code.is_empty()).then_some(effective_code),
                 pin_opt.as_deref(),
             );
             if let Some(ref mut p_str) = pin_opt {
@@ -1764,11 +1926,33 @@ async fn connect_private_cloud_peer_id_inner(
         transport_kind,
         client.cached_policy(),
     );
+    let effective_code = if clean_code.is_empty() {
+        kuku_proto::derive_peer_code(&client.host_id)
+    } else {
+        clean_code.clone()
+    };
+    let bm_addr = format_bookmark_addr_for_connection(
+        transport_kind,
+        &client.addr,
+        &effective_code,
+    );
+    let bm_pin = (!client.trusted_device_enrolled)
+        .then_some(pin_opt.as_deref())
+        .flatten();
+    kuku_remote_backend::ops::record_connected_host_bookmark(
+        &state,
+        &client.host_id,
+        &view.host_name,
+        &bm_addr,
+        Some(&effective_code),
+        bm_pin,
+        client.host_identity_pubkey_hex.as_deref(),
+    );
     state.record_authorized_session_lease(
         &client,
         (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone()),
         matched_peer,
-        (!clean_code.is_empty()).then(|| clean_code.clone()),
+        (!effective_code.is_empty()).then_some(effective_code),
         pin_opt.as_deref(),
     );
     if let Some(ref mut p_str) = pin_opt {
@@ -2034,7 +2218,13 @@ async fn scan_lan_hosts_inner(
     timeout_ms: Option<u64>,
     state: State<'_, RemoteAppState>,
 ) -> Result<Vec<kuku_remote::DiscoveredPeer>, String> {
-    let peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, timeout_ms.unwrap_or(600)).await;
+    let hints = collect_known_lan_unicast_hints(&state);
+    let peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+        DEFAULT_DISCOVERY_UDP_PORT,
+        timeout_ms.unwrap_or(600),
+        &hints,
+    )
+    .await;
     // Return all discovered LAN KRP hosts (excluding self) so devices on the same LAN using
     // Manual Approval or a different account are always visible and connectable.
     Ok(peers
@@ -2359,7 +2549,13 @@ async fn connect_remote_host_inner(
             }
         }
         if need_beacon_scan && !bare_hostname.is_empty() {
-            let peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 550).await;
+            let hints = collect_known_lan_unicast_hints(&state);
+            let peers = kuku_remote::discovery::scan_lan_peers_with_hints(
+                DEFAULT_DISCOVERY_UDP_PORT,
+                550,
+                &hints,
+            )
+            .await;
             if let Some(peer) = peers.into_iter().find(|p| {
                 p.beacon.host_id != state.device_id && lan_peer_matches_hostname(p, &bare_hostname)
             }) {
@@ -2465,20 +2661,19 @@ async fn connect_remote_host_inner(
         clean_pin
     };
     if remember {
-        if let Ok(mut bms) = state.bookmarks.write() {
-            bms.retain(|b| {
-                b.host_id != view.host_id && b.addr != clean_addr && b.addr != effective_addr
-            });
-            bms.push(SavedHostBookmark {
-                host_id: view.host_id.clone(),
-                host_name: view.host_name.clone(),
-                addr: clean_addr,
-                security_pin: bookmark_pin,
-                host_identity_pubkey_hex: client.host_identity_pubkey_hex.clone(),
-            });
-            save_bookmarks(&state.data_dir, &bms);
-        }
-    } else if let Some(mut p) = bookmark_pin {
+        let derived_code = kuku_proto::derive_peer_code(&view.host_id);
+        let peer_code_opt = (!derived_code.is_empty()).then_some(derived_code);
+        kuku_remote_backend::ops::record_connected_host_bookmark(
+            &state,
+            &view.host_id,
+            &view.host_name,
+            &effective_addr,
+            peer_code_opt.as_deref(),
+            bookmark_pin.as_deref(),
+            client.host_identity_pubkey_hex.as_deref(),
+        );
+    }
+    if let Some(mut p) = bookmark_pin {
         kuku_remote::zeroize_string(&mut p);
     }
 
@@ -2559,11 +2754,13 @@ pub fn remove_saved_bookmark(
 ) -> Vec<SavedHostBookmark> {
     let hid = host_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let ad = addr.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    if let Ok(mut bms) = state.bookmarks.write() {
+    let mut removed_ids: Vec<String> = Vec::new();
+    let snapshot = if let Ok(mut bms) = state.bookmarks.write() {
         for bm in bms.iter() {
             let match_id = hid.as_deref().is_some_and(|h| bm.host_id == h);
             let match_addr = ad.as_deref().is_some_and(|a| bm.addr == a);
             if (match_id || match_addr) && !bm.host_id.trim().is_empty() {
+                removed_ids.push(bm.host_id.clone());
                 kuku_remote::remove_global_pinned_host_key(&bm.host_id);
                 state.remove_authorized_session_lease(&bm.host_id);
                 if let Ok(guard) = state.mcp_engine.lock()
@@ -2574,6 +2771,9 @@ pub fn remove_saved_bookmark(
             }
         }
         if let Some(ref h) = hid {
+            if !removed_ids.iter().any(|id| id == h) {
+                removed_ids.push(h.clone());
+            }
             kuku_remote::remove_global_pinned_host_key(h);
             state.remove_authorized_session_lease(h);
             if let Ok(guard) = state.mcp_engine.lock()
@@ -2587,10 +2787,15 @@ pub fn remove_saved_bookmark(
             let match_addr = ad.as_deref().is_some_and(|a| b.addr == a);
             !(match_id || match_addr)
         });
-        save_bookmarks(&state.data_dir, &bms);
-        return bms.clone();
+        bms.clone()
+    } else {
+        return Vec::new();
+    };
+    for rid in &removed_ids {
+        kuku_remote_backend::piv_auth::record_bookmark_tombstone(&state, rid);
     }
-    Vec::new()
+    let _ = kuku_remote_backend::persist_bookmarks_in_state(&state);
+    snapshot
 }
 
 pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
@@ -3027,7 +3232,11 @@ async fn reconnect_host_via_relay_inner(
         .ok()
         .and_then(|g| g.clone())
         .or_else(|| load_standby_self_hosted(&state.data_dir));
-    let saved_sh_nodes = load_self_hosted_relays(&state.data_dir);
+    let saved_sh_nodes = state
+        .self_hosted_relays
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let has_private_sh = cfg_opt.is_some() || !saved_sh_nodes.is_empty();
 
     // Strict Direct-P2P Cost Protection Policy:
@@ -3073,7 +3282,7 @@ async fn reconnect_host_via_relay_inner(
     let mut last_sh_err: Option<String> = None;
 
     // 1. Try Private Self-Hosted Relay first (preferred self-hosted relay -> saved nodes -> standby config).
-    let prefs = crate::load_ui_preferences(&state.data_dir);
+    let prefs = kuku_remote_backend::ops::get_ui_preferences(&state);
     let mut sh_candidates: Vec<(String, String, Option<String>)> = Vec::new();
     if let Some(pref_id) = prefs
         .preferred_self_hosted_relay_id
@@ -3783,6 +3992,7 @@ async fn try_silent_upgrade_connection_inner(
         krp_port: kuku_proto::DEFAULT_KRP_PORT,
         lan_addrs: Vec::new(),
         wan_addrs: Vec::new(),
+        wol_enabled: false,
         wol_macs: Vec::new(),
         wol_broadcast_addrs: Vec::new(),
         requires_pin: pin_opt.is_some(),
@@ -3792,7 +4002,11 @@ async fn try_silent_upgrade_connection_inner(
     });
 
     let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay).then(|| {
-        let relays = load_self_hosted_relays(&state.data_dir);
+        let relays = state
+            .self_hosted_relays
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let standby = standby_sh.clone().map(standby_cfg_to_relay_node);
         kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
             &relays,
@@ -4291,6 +4505,7 @@ async fn handoff_reconnect_host_inner(
                     krp_port: kuku_proto::DEFAULT_KRP_PORT,
                     lan_addrs: direct_candidates.clone(),
                     wan_addrs: Vec::new(),
+                    wol_enabled: false,
                     wol_macs: Vec::new(),
                     wol_broadcast_addrs: Vec::new(),
                     requires_pin: pin_opt.is_some(),
@@ -5040,6 +5255,7 @@ pub struct RemoteSessionLiveMeta {
     #[serde(default)]
     pub is_lan: bool,
     pub direct_network: Option<kuku_remote::DirectNetwork>,
+    pub effective_encryption_mode: kuku_proto::DirectCipherMode,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -5118,6 +5334,7 @@ pub fn poll_remote_live_meta(
         addr: client.addr.clone(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
+        effective_encryption_mode: client.effective_encryption_mode,
         local_nic_hash: compute_local_nic_hash_cached(),
         capture_ms: telem.capture_ms,
         encode_ms: telem.encode_ms,
@@ -8222,12 +8439,14 @@ pub async fn set_agent_security_pin(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_agent_security_options(
     dynamic_token_enabled: Option<bool>,
     manual_approval_enabled: Option<bool>,
     require_verify_for_same_account: Option<bool>,
     lan_only_mode: Option<bool>,
     guard_banner_mode: Option<String>,
+    require_piv_hardware_controller: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
     Box::pin(kuku_remote_backend::ops::set_agent_security_options(
@@ -8236,6 +8455,7 @@ pub async fn set_agent_security_options(
         require_verify_for_same_account,
         lan_only_mode,
         guard_banner_mode,
+        require_piv_hardware_controller,
         &state,
     ))
     .await
@@ -9590,6 +9810,52 @@ pub fn report_hot_ui_boot_failure(
 }
 
 #[tauri::command]
+pub fn confirm_app_boot_healthy(state: State<'_, RemoteAppState>) {
+    kuku_remote_backend::ops::confirm_app_boot_healthy(&state);
+}
+
+#[tauri::command]
+pub fn get_ota_rollback_status(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::ota_rollback::OtaRollbackStatusView {
+    kuku_remote_backend::ops::get_ota_rollback_status(&state)
+}
+
+#[tauri::command]
+pub async fn rollback_last_hot_update(
+    feedback: Option<kuku_remote_backend::ota_rollback::RollbackFeedbackInput>,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(kuku_remote_backend::ops::rollback_last_hot_update(
+        feedback, &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn flush_pending_rollback_feedback(
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<kuku_proto::CloudFeedbackSubmitResponse>, String> {
+    Box::pin(kuku_remote_backend::ops::flush_pending_rollback_feedback(&state)).await
+}
+
+#[tauri::command]
+pub async fn submit_auto_rollback_feedback(
+    input: kuku_remote_backend::ota_rollback::RollbackFeedbackInput,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudFeedbackSubmitResponse, String> {
+    Box::pin(kuku_remote_backend::ops::submit_auto_rollback_feedback(
+        input, &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn dismiss_auto_rollback_notice(state: State<'_, RemoteAppState>) {
+    kuku_remote_backend::ops::dismiss_auto_rollback_notice(&state);
+}
+
+#[tauri::command]
 pub async fn check_app_update(
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
@@ -10226,9 +10492,18 @@ pub async fn trigger_custom_power_webhook(
         let (parsed_url, parsed_method, header_map, body_opt) =
             validate_custom_power_webhook_input(&url, &method, &headers_vec, body.as_deref())?;
         let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(2_000, 15_000));
-        let http_client = reqwest::Client::builder()
+        let proxy_mode = kuku_remote::system_proxy::current_user_proxy_settings().mode;
+        let mut client_builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(3))
+            .redirect(reqwest::redirect::Policy::limited(3));
+        if proxy_mode == kuku_remote::system_proxy::NetworkProxyMode::Direct {
+            client_builder = client_builder.no_proxy();
+        } else {
+            client_builder = client_builder.proxy(reqwest::Proxy::custom(
+                kuku_remote::system_proxy::resolve_http_proxy_for_url,
+            ));
+        }
+        let http_client = client_builder
             .build()
             .map_err(|e| format!("webhook_client_init_failed: {e}"))?;
 
@@ -10267,6 +10542,64 @@ pub async fn wake_remote_device(
         kuku_remote_backend::ops::wake_remote_device(&state, device_id, macs, broadcast_addrs)
             .await
     })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_local_wol_readiness(
+    selected_macs: Option<Vec<String>>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::wol::LocalWolReadinessReport, String> {
+    Box::pin(kuku_remote_backend::ops::inspect_local_wol_readiness(
+        selected_macs,
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_local_wol_os_setup(
+    adapter_ids: Vec<String>,
+    disable_fast_startup: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::wol::LocalWolOsSetupResult, String> {
+    Box::pin(kuku_remote_backend::ops::apply_local_wol_os_setup(
+        adapter_ids,
+        disable_fast_startup,
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn verify_local_wol_availability(
+    selected_macs: Vec<String>,
+    broadcast_addrs: Option<Vec<String>>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::wol::LocalWolVerifyResult, String> {
+    Box::pin(kuku_remote_backend::ops::verify_local_wol_availability(
+        selected_macs,
+        broadcast_addrs,
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn set_agent_wol_config(
+    enabled: bool,
+    selected_macs: Vec<String>,
+    broadcast_addrs: Vec<String>,
+    bios_confirmed: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    Box::pin(kuku_remote_backend::ops::set_agent_wol_config(
+        enabled,
+        selected_macs,
+        broadcast_addrs,
+        bios_confirmed,
+        &state,
+    ))
     .await
 }
 
@@ -10784,6 +11117,7 @@ pub fn sync_ui_preferences(
     keep_connection_on_stage_exit: Option<bool>,
     mobile_auto_pip_on_background: Option<bool>,
     preferred_self_hosted_relay_id: Option<String>,
+    preferred_official_relay_id: Option<String>,
     relay_sync_enabled: Option<bool>,
     relay_sync_include_keys: Option<bool>,
     boss_key_enabled: Option<bool>,
@@ -10809,6 +11143,7 @@ pub fn sync_ui_preferences(
             keep_connection_on_stage_exit,
             mobile_auto_pip_on_background,
             preferred_self_hosted_relay_id: preferred_self_hosted_relay_id.as_deref(),
+            preferred_official_relay_id: preferred_official_relay_id.as_deref(),
             relay_sync_enabled,
             relay_sync_include_keys,
             boss_key_enabled,
@@ -10838,7 +11173,7 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return;
     };
-    let candidates: Vec<(String, Arc<KrpRemoteClient>)> = st
+    let candidates: Vec<String> = st
         .clients
         .lock()
         .ok()
@@ -10849,14 +11184,13 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
                         && cli.transport_kind == TransportPathKind::DirectP2p
                         && cli.is_connected()
                 })
-                .map(|(hid, cli)| (hid.clone(), Arc::clone(cli)))
+                .map(|(hid, _)| hid.clone())
                 .collect()
         })
         .unwrap_or_default();
     if candidates.is_empty() {
         return;
     }
-    let p2p_cfg = kuku_remote::p2p_config::snapshot();
     let local_client_name = crate::resolve_local_device_name(&st.data_dir);
     let self_device_id = st.device_id.clone();
     ensure_active_cloud_lease_synced(&st);
@@ -10881,7 +11215,34 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
     });
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        for (hid, existing) in candidates {
+        for hid in candidates {
+            let Some(st_now) = app_clone.try_state::<RemoteAppState>() else {
+                break;
+            };
+            if st_now.active_kicked_host_reason(&hid).is_some() {
+                continue;
+            }
+            let host_conn_lock = st_now.connect_lock_for(&hid);
+            let _host_guard = host_conn_lock.lock().await;
+            let p2p_cfg = kuku_remote::p2p_config::snapshot();
+            let Some(existing) = st_now
+                .clients
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&hid).cloned())
+            else {
+                continue;
+            };
+            if existing.via_relay
+                || existing.transport_kind != TransportPathKind::DirectP2p
+                || !existing.is_connected()
+                || existing.is_via_proxy()
+                || existing.addr.starts_with("udp://")
+                || st_now.active_kicked_host_reason(&hid).is_some()
+                || existing.has_disruptive_live_workloads()
+            {
+                continue;
+            }
             let is_lan = existing
                 .direct_network()
                 .is_some_and(kuku_remote::DirectNetwork::is_lan)
@@ -10896,66 +11257,68 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
             if desired == existing.effective_encryption_mode {
                 continue;
             }
-            let (mut pin_opt, expected_pk) = if let Some(st_pre) =
-                app_clone.try_state::<RemoteAppState>()
-            {
-                let lease_opt = st_pre.lookup_authorized_session_lease(&hid);
-                let pin_val = lease_opt
-                    .as_ref()
-                    .and_then(|l| st_pre.unseal_lease_pin(l))
-                    .or_else(|| {
-                        st_pre.bookmarks.read().ok().and_then(|bms| {
-                            bms.iter()
-                                .find(|b| b.host_id == hid)
-                                .and_then(|b| b.security_pin.clone())
-                        })
-                    });
-                let pk_val = st_pre
-                    .bookmarks
-                    .read()
-                    .ok()
-                    .and_then(|bms| {
+            let lease_opt = st_now.lookup_authorized_session_lease(&hid);
+            let mut pin_opt = lease_opt
+                .as_ref()
+                .and_then(|l| st_now.unseal_lease_pin(l))
+                .or_else(|| {
+                    st_now.bookmarks.read().ok().and_then(|bms| {
                         bms.iter()
                             .find(|b| b.host_id == hid)
-                            .and_then(|b| b.host_identity_pubkey_hex.clone())
+                            .and_then(|b| b.security_pin.clone())
                     })
-                    .or_else(|| {
-                        lease_opt
-                            .as_ref()
-                            .and_then(|l| l.host_identity_pubkey_hex.clone())
-                    });
-                (pin_val, pk_val)
-            } else {
-                (None, None)
-            };
-            let connect_res = KrpRemoteClient::connect_probe_with_handoff(
-                &existing.addr,
-                Some(&hid),
-                &self_device_id,
-                &local_client_name,
-                pin_opt.as_deref(),
-                tok_opt.as_deref(),
-                effective_uid.as_deref(),
-                account_lease_opt.as_ref(),
-                false,
-                None,
-                2,
+                });
+            let expected_pk = st_now
+                .bookmarks
+                .read()
+                .ok()
+                .and_then(|bms| {
+                    bms.iter()
+                        .find(|b| b.host_id == hid)
+                        .and_then(|b| b.host_identity_pubkey_hex.clone())
+                })
+                .or_else(|| {
+                    lease_opt
+                        .as_ref()
+                        .and_then(|l| l.host_identity_pubkey_hex.clone())
+                });
+            let connect_res = kuku_remote::with_auto_reconnect_connect(
+                true,
+                KrpRemoteClient::connect_probe_with_handoff(
+                    &existing.addr,
+                    Some(&hid),
+                    &self_device_id,
+                    &local_client_name,
+                    pin_opt.as_deref(),
+                    tok_opt.as_deref(),
+                    effective_uid.as_deref(),
+                    account_lease_opt.as_ref(),
+                    false,
+                    None,
+                    3,
+                ),
             )
             .await;
-            if let Some(ref mut p) = pin_opt {
-                kuku_remote::zeroize_string(p);
-            }
             let Ok(new_direct) = connect_res else {
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
                 continue;
             };
             if let Some(ref expected) = expected_pk
                 && new_direct.verify_pinned_host_identity(expected).is_err()
             {
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
                 new_direct.disconnect();
                 continue;
             }
             if new_direct.effective_encryption_mode == existing.effective_encryption_mode {
                 // Host minimum security floor clamped to the same tier; keep existing socket.
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
                 new_direct.disconnect();
                 continue;
             }
@@ -10967,13 +11330,12 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
                     .wait_for_initial_video_frame(std::time::Duration::from_millis(650))
                     .await
             {
+                if let Some(ref mut p) = pin_opt {
+                    kuku_remote::zeroize_string(p);
+                }
                 new_direct.disconnect();
                 continue;
             }
-            let Some(st_now) = app_clone.try_state::<RemoteAppState>() else {
-                new_direct.disconnect();
-                break;
-            };
             let mut swapped = false;
             if let Ok(mut map) = st_now.clients.lock()
                 && map
@@ -10983,6 +11345,25 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
                 map.insert(hid.clone(), Arc::clone(&new_direct));
                 swapped = true;
             }
+            if swapped {
+                st_now.clear_handoff_grace(&hid);
+                st_now.clear_silent_upgrade_backoff(&hid);
+                let direct_addr_opt = (!new_direct.addr.starts_with("relay://")
+                    && !new_direct.addr.starts_with("ws://")
+                    && !new_direct.addr.starts_with("wss://"))
+                .then(|| new_direct.addr.clone());
+                st_now.record_authorized_session_lease(
+                    &new_direct,
+                    direct_addr_opt,
+                    None,
+                    None,
+                    pin_opt.as_deref(),
+                );
+            }
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            drop(_host_guard);
             if swapped {
                 spawn_client_control_event_forwarder(&app_clone, &new_direct);
                 existing.disconnect();
@@ -10997,7 +11378,7 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
 
 #[tauri::command]
 pub fn get_boss_key_status(state: State<'_, RemoteAppState>) -> crate::boss_key::BossKeyStatusView {
-    let prefs = crate::load_ui_preferences(&state.data_dir);
+    let prefs = kuku_remote_backend::ops::get_ui_preferences(&state);
     crate::boss_key::status(&prefs)
 }
 
@@ -11086,8 +11467,8 @@ pub fn get_piv_runtime_status(
 }
 
 #[tauri::command]
-pub fn detect_piv_card() -> kuku_remote_backend::piv_auth::PivDetectedCardView {
-    kuku_remote_backend::piv_auth::detect_piv_card()
+pub async fn detect_piv_card() -> kuku_remote_backend::piv_auth::PivDetectedCardView {
+    Box::pin(kuku_remote_backend::piv_auth::detect_piv_card_async()).await
 }
 
 struct TauriPivHost(AppHandle);
@@ -11295,6 +11676,18 @@ mod ipc_stack_budget_tests {
             ),
             ("check_app_update", ret_sz_1::<St, _>(check_app_update)),
             (
+                "rollback_last_hot_update",
+                ret_sz_2::<_, St, _>(rollback_last_hot_update),
+            ),
+            (
+                "flush_pending_rollback_feedback",
+                ret_sz_1::<St, _>(flush_pending_rollback_feedback),
+            ),
+            (
+                "submit_auto_rollback_feedback",
+                ret_sz_2::<_, St, _>(submit_auto_rollback_feedback),
+            ),
+            (
                 "download_and_install_app_update",
                 ret_sz_2::<_, St, _>(download_and_install_app_update),
             ),
@@ -11399,6 +11792,22 @@ mod ipc_stack_budget_tests {
                 ret_sz_4::<_, _, _, St, _>(wake_remote_device),
             ),
             (
+                "inspect_local_wol_readiness",
+                ret_sz_2::<_, St, _>(inspect_local_wol_readiness),
+            ),
+            (
+                "apply_local_wol_os_setup",
+                ret_sz_3::<_, _, St, _>(apply_local_wol_os_setup),
+            ),
+            (
+                "verify_local_wol_availability",
+                ret_sz_3::<_, _, St, _>(verify_local_wol_availability),
+            ),
+            (
+                "set_agent_wol_config",
+                ret_sz_5::<_, _, _, _, St, _>(set_agent_wol_config),
+            ),
+            (
                 "trigger_custom_power_webhook",
                 ret_sz_5::<_, _, _, _, _, _>(trigger_custom_power_webhook),
             ),
@@ -11458,7 +11867,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "set_agent_security_options",
-                ret_sz_6::<_, _, _, _, _, St, _>(set_agent_security_options),
+                ret_sz_7::<_, _, _, _, _, _, St, _>(set_agent_security_options),
             ),
             (
                 "set_agent_host_preferences",
@@ -11710,6 +12119,9 @@ mod tests {
             qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(None),
             standby_sh_shutdown: Mutex::new(None),
+            self_hosted_relays: RwLock::new(Vec::new()),
+            network_proxy: RwLock::new(kuku_remote::system_proxy::NetworkProxySettings::default()),
+            ui_preferences: RwLock::new(crate::UiPreferencesView::default()),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
@@ -12026,6 +12438,7 @@ mod tests {
             krp_port: 0,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -12044,6 +12457,7 @@ mod tests {
             krp_port: 17560,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -12212,6 +12626,7 @@ mod tests {
                 addr: "192.168.1.99:17560".to_owned(),
                 security_pin: None,
                 host_identity_pubkey_hex: None,
+                ..Default::default()
             });
         }
         let (hid_bm, key_bm) =

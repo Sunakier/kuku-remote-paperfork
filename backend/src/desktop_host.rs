@@ -1998,6 +1998,78 @@ where
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostGuardWorkRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_host_guard_dodge_pos(
+    work: HostGuardWorkRect,
+    cur_pos: (i32, i32),
+    win_size: (i32, i32),
+    ptr: (i32, i32),
+) -> (i32, i32) {
+    let (cur_x, cur_y) = cur_pos;
+    let win_w = win_size.0.max(80);
+    let win_h = win_size.1.max(24);
+    let (ptr_x, ptr_y) = ptr;
+    let hits_ptr = |x: i32, y: i32| -> bool {
+        ptr_x >= x - 8 && ptr_x <= x + win_w + 8 && ptr_y >= y - 8 && ptr_y <= y + win_h + 8
+    };
+
+    let min_x = work.left + 16;
+    let max_x = (work.right - win_w - 16).max(min_x);
+    let min_y = work.top + 12;
+    let max_y = (work.bottom - win_h - 16).max(min_y);
+    let mid_y = work.top + (work.bottom - work.top) / 2;
+
+    let keep_x = cur_x.clamp(min_x, max_x);
+    let keep_y = cur_y.clamp(min_y, max_y);
+
+    // Candidate 1 / 2: prefer sidestepping up back toward home when already pushed below top row;
+    // otherwise sidestep locally below cursor while staying in the upper half.
+    let down_y = ptr_y
+        .saturating_add(24)
+        .max(cur_y.saturating_add(win_h).saturating_add(16));
+    let up_y = ptr_y
+        .saturating_sub(win_h)
+        .saturating_sub(24)
+        .min(cur_y.saturating_sub(win_h).saturating_sub(16));
+    if cur_y > work.top + 80 && up_y >= min_y && !hits_ptr(keep_x, up_y) {
+        return (keep_x, up_y);
+    }
+    if down_y <= max_y && down_y <= mid_y && !hits_ptr(keep_x, down_y) {
+        return (keep_x, down_y);
+    }
+    if up_y >= min_y && !hits_ptr(keep_x, up_y) {
+        return (keep_x, up_y);
+    }
+
+    // Candidate 3: horizontal sidestep left on the same top row (never drops to bottom-right).
+    let left_x = cur_x.saturating_sub(win_w).saturating_sub(24).max(min_x);
+    if !hits_ptr(left_x, keep_y) {
+        return (left_x, keep_y);
+    }
+
+    // Candidate 4: horizontal sidestep right on the same row.
+    let right_x = cur_x.saturating_add(win_w).saturating_add(24).min(max_x);
+    if !hits_ptr(right_x, keep_y) {
+        return (right_x, keep_y);
+    }
+
+    // Fallback for tiny displays only.
+    if cur_y + win_h / 2 >= mid_y {
+        (keep_x, (work.top + 44).clamp(min_y, max_y))
+    } else {
+        (keep_x, max_y)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2789,5 +2861,35 @@ mod tests {
         let degenerate = compute_win_ccd_scale_summary(0, 99, -1);
         assert_eq!(degenerate.current_percent, 100);
         assert_eq!(degenerate.options, vec![100]);
+    }
+
+    #[test]
+    fn host_guard_dodge_sidesteps_locally_without_jumping_to_bottom_right() {
+        let work = HostGuardWorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let home = (1920 - 476 - 16, 44);
+        let size = (476, 58);
+
+        // Pointer enters the top-right banner -> sidesteps just below cursor in upper half (not ~966 bottom-right).
+        let (dx1, dy1) = compute_host_guard_dodge_pos(work, home, size, (1600, 70));
+        assert_eq!(dx1, home.0);
+        assert!(dy1 > 100 && dy1 < 300, "unexpected dodge y={dy1}");
+
+        // Pointer chases down to the sidestepped banner -> moves back upward above cursor.
+        let (dx2, dy2) = compute_host_guard_dodge_pos(work, (dx1, dy1), size, (1600, dy1 + 20));
+        assert_eq!(dx2, home.0);
+        assert!(dy2 >= 12 && dy2 + size.1 < dy1 + 20, "unexpected upward dodge y={dy2}");
+
+        // Pointer blocks top-right AND space just below in tight space -> sidesteps left horizontally on top row.
+        let (dx3, dy3) = compute_host_guard_dodge_pos(work, (home.0, 20), size, (1600, 50));
+        if dy3 == 20 {
+            assert!(dx3 + size.0 < 1600);
+        } else {
+            assert!(dy3 < 300);
+        }
     }
 }

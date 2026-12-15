@@ -145,6 +145,14 @@ fn ui_pref_default_true() -> bool {
     true
 }
 
+fn ui_pref_default_direct_encryption_mode() -> String {
+    "weak".to_owned()
+}
+
+fn ui_pref_default_host_min_direct_encryption_mode() -> String {
+    "none".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferencesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +171,12 @@ pub struct UiPreferencesView {
     pub relay_sync_enabled: bool,
     #[serde(default)]
     pub relay_sync_include_keys: bool,
+    #[serde(default = "ui_pref_default_direct_encryption_mode")]
+    pub direct_encryption_mode: String,
+    #[serde(default)]
+    pub allow_wan_p2p_unencrypted: bool,
+    #[serde(default = "ui_pref_default_host_min_direct_encryption_mode")]
+    pub host_min_direct_encryption_mode: String,
 }
 
 impl Default for UiPreferencesView {
@@ -176,6 +190,9 @@ impl Default for UiPreferencesView {
             preferred_self_hosted_relay_id: None,
             relay_sync_enabled: false,
             relay_sync_include_keys: false,
+            direct_encryption_mode: ui_pref_default_direct_encryption_mode(),
+            allow_wan_p2p_unencrypted: false,
+            host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
         }
     }
 }
@@ -322,6 +339,7 @@ pub struct RemoteSessionLiveMeta {
     #[serde(default)]
     pub is_lan: bool,
     pub direct_network: Option<kuku_remote::DirectNetwork>,
+    pub effective_encryption_mode: kuku_proto::DirectCipherMode,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -705,6 +723,9 @@ fn save_ui_preferences(
     preferred_self_hosted_relay_id: Option<&str>,
     relay_sync_enabled: Option<bool>,
     relay_sync_include_keys: Option<bool>,
+    direct_encryption_mode: Option<&str>,
+    allow_wan_p2p_unencrypted: Option<bool>,
+    host_min_direct_encryption_mode: Option<&str>,
 ) -> UiPreferencesView {
     let mut cur = load_ui_preferences(dir);
     if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
@@ -741,6 +762,25 @@ fn save_ui_preferences(
     if let Some(sync_keys) = relay_sync_include_keys {
         cur.relay_sync_include_keys = sync_keys;
     }
+    if let Some(direct_enc) = direct_encryption_mode {
+        cur.direct_encryption_mode = kuku_proto::DirectCipherMode::parse_pref(direct_enc)
+            .as_str()
+            .to_owned();
+    }
+    if let Some(allow_wan) = allow_wan_p2p_unencrypted {
+        cur.allow_wan_p2p_unencrypted = allow_wan;
+    }
+    if let Some(host_floor) = host_min_direct_encryption_mode {
+        cur.host_min_direct_encryption_mode =
+            kuku_proto::DirectCipherMode::parse_min_floor(host_floor)
+                .as_str()
+                .to_owned();
+    }
+    kuku_remote::p2p_config::apply_direct_encryption_prefs(
+        Some(&cur.direct_encryption_mode),
+        Some(cur.allow_wan_p2p_unencrypted),
+        Some(&cur.host_min_direct_encryption_mode),
+    );
     let _ = fs::create_dir_all(dir);
     if let Ok(s) = serde_json::to_string_pretty(&cur) {
         let _ = fs::write(dir.join(UI_PREFS_FILE), s);
@@ -886,6 +926,12 @@ impl OhosRemoteRuntime {
             .build()
             .map_err(|e| format!("tokio init error: {e}"))?;
         let _ = fs::create_dir_all(&meta.files_dir);
+        let ui_prefs_boot = load_ui_preferences(&meta.files_dir);
+        kuku_remote::p2p_config::apply_direct_encryption_prefs(
+            Some(&ui_prefs_boot.direct_encryption_mode),
+            Some(ui_prefs_boot.allow_wan_p2p_unencrypted),
+            Some(&ui_prefs_boot.host_min_direct_encryption_mode),
+        );
         init_network_profile_cache(&meta.files_dir);
         let _ = init_global_controller_identity(&meta.files_dir);
         init_global_pinned_hosts(&meta.files_dir);
@@ -1407,6 +1453,7 @@ impl OhosRemoteRuntime {
                 krp_port,
                 lan_addrs,
                 wan_addrs: Vec::new(),
+                wol_enabled: false,
                 wol_macs: Vec::new(),
                 wol_broadcast_addrs: Vec::new(),
                 requires_pin: hosting_active && self.agent_backend.requires_pin(),
@@ -3907,6 +3954,7 @@ impl OhosRemoteRuntime {
                     addr: cli.addr.clone(),
                     is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
                     direct_network,
+                    effective_encryption_mode: cli.effective_encryption_mode,
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -5945,6 +5993,18 @@ impl OhosRemoteRuntime {
                     .get("relaySyncIncludeKeys")
                     .or_else(|| args.get("relay_sync_include_keys"))
                     .and_then(Value::as_bool);
+                let direct_enc = args
+                    .get("directEncryptionMode")
+                    .or_else(|| args.get("direct_encryption_mode"))
+                    .and_then(Value::as_str);
+                let allow_wan_unenc = args
+                    .get("allowWanP2pUnencrypted")
+                    .or_else(|| args.get("allow_wan_p2p_unencrypted"))
+                    .and_then(Value::as_bool);
+                let host_min_direct_enc = args
+                    .get("hostMinDirectEncryptionMode")
+                    .or_else(|| args.get("host_min_direct_encryption_mode"))
+                    .and_then(Value::as_str);
                 let saved = save_ui_preferences(
                     &self.current_files_dir(),
                     language,
@@ -5955,6 +6015,9 @@ impl OhosRemoteRuntime {
                     pref_sh_id,
                     relay_sync_en,
                     relay_sync_keys,
+                    direct_enc,
+                    allow_wan_unenc,
+                    host_min_direct_enc,
                 );
                 if let Ok(val) = serde_json::to_value(&saved) {
                     self.events.emit("kuku-ui-preferences-updated", val.clone());
@@ -6560,6 +6623,7 @@ impl OhosRemoteRuntime {
             krp_port: DEFAULT_KRP_PORT,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: pin_opt.is_some(),

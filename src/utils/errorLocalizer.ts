@@ -221,6 +221,21 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/set_display_resolution_failed|display_modes_failed/i.test(raw)) {
     return t("errors.displayResolutionFailed");
   }
+  if (/wol_bios_confirm_required/i.test(raw)) {
+    return t("errors.wolBiosConfirmRequired");
+  }
+  if (/wol_verification_required/i.test(raw)) {
+    return t("errors.wolVerificationRequired");
+  }
+  if (/wol_mac_required/i.test(raw)) {
+    return t("errors.wolMacRequired");
+  }
+  if (/wol_not_configured|wol_disabled_on_host|wake-on-lan has not been configured/i.test(raw)) {
+    return t("errors.wolNotConfigured");
+  }
+  if (/wol_unsupported_os/i.test(raw)) {
+    return t("errors.wolUnsupportedOs");
+  }
 
   // 5. File Transfer & Transport Errors
   if (/path traversal|PATH_TRAVERSAL_FORBIDDEN/i.test(raw)) {

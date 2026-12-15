@@ -187,3 +187,28 @@ describe("errorLocalizer peer connect & Error prefix normalization", () => {
     );
   });
 });
+
+describe("errorLocalizer WoL host configuration errors", () => {
+  it("maps wol_* backend errors to localized error keys", () => {
+    assert.equal(
+      localizeRemoteError("wol_verification_required: run check first", mockT),
+      "errors.wolVerificationRequired"
+    );
+    assert.equal(
+      localizeRemoteError("wol_bios_confirm_required: confirm BIOS", mockT),
+      "errors.wolBiosConfirmRequired"
+    );
+    assert.equal(
+      localizeRemoteError("wol_mac_required: select MAC", mockT),
+      "errors.wolMacRequired"
+    );
+    assert.equal(
+      localizeRemoteError("wol_not_configured", mockT),
+      "errors.wolNotConfigured"
+    );
+    assert.equal(
+      localizeRemoteError("wol_unsupported_os", mockT),
+      "errors.wolUnsupportedOs"
+    );
+  });
+});

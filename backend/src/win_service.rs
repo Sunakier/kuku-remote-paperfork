@@ -146,6 +146,9 @@ pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
 
 #[cfg(not(target_os = "windows"))]
 pub fn install_windows_prelogin_service(_user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
+    if kuku_remote::portable::is_portable_mode() {
+        return Err("便携模式下禁止安装宿主机系统服务".into());
+    }
     Err("Windows pre-login service is only supported on Windows".to_owned())
 }
 
@@ -155,7 +158,7 @@ pub fn uninstall_windows_prelogin_service() -> Result<WindowsPreloginStatus, Str
 }
 
 #[cfg(target_os = "windows")]
-const HANDOFF_DIR: &str = r"C:\Users\Public\KuKuRemote";
+pub(crate) const HANDOFF_DIR: &str = r"C:\Users\Public\KuKuRemote";
 
 #[cfg(target_os = "windows")]
 pub fn notify_prelogin_agent_yield_on_windows() {
@@ -484,6 +487,9 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
 
 #[cfg(target_os = "windows")]
 pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&Path>) {
+    if kuku_remote::portable::is_portable_mode() {
+        return;
+    }
     if !crate::desktop_host::is_process_elevated() {
         return;
     }
@@ -573,6 +579,9 @@ pub fn apply_windows_prelogin_uninstall_elevated() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn install_windows_prelogin_service(user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
+    if kuku_remote::portable::is_portable_mode() {
+        return Err("便携模式下禁止安装宿主机系统服务".into());
+    }
     let _ = crate::autostart::set_autostart_enabled(true);
     let perm = crate::desktop_host::permission_status();
     if perm.is_elevated {
@@ -1256,6 +1265,125 @@ fn spawn_console_system_worker(
 }
 
 #[cfg(target_os = "windows")]
+fn process_pending_system_ota_rollback_request(handoff: &Path) {
+    use std::io::Read as _;
+
+    let req_path = handoff.join("ota_rollback_request.json");
+    if !req_path.is_file() {
+        return;
+    }
+    let raw_req = fs::read_to_string(&req_path).ok();
+    let _ = fs::remove_file(&req_path);
+    let Some(raw_req) = raw_req else {
+        return;
+    };
+    let Ok(req) = serde_json::from_str::<crate::ota_rollback::WindowsRollbackRequest>(&raw_req)
+    else {
+        return;
+    };
+    let now_ms = crate::ota_updater::now_epoch_ms();
+    if now_ms.saturating_sub(req.requested_at_ms) > 120_000 {
+        return;
+    }
+
+    let sys_root = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let sys_rb_root = sys_root.join(crate::ota_rollback::ROLLBACK_DIR_NAME);
+    let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
+    let Ok(raw_manifest) = fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let Ok(manifest) =
+        serde_json::from_str::<crate::ota_rollback::TrustedSystemRollbackManifest>(&raw_manifest)
+    else {
+        return;
+    };
+    if manifest.from_version != req.from_version || manifest.to_version != req.to_version {
+        return;
+    }
+
+    let backup_path = PathBuf::from(&manifest.backup_path);
+    let Ok(canon_backup) = fs::canonicalize(&backup_path) else {
+        return;
+    };
+    let Ok(canon_rb_root) = fs::canonicalize(&sys_rb_root) else {
+        return;
+    };
+    if !canon_backup.starts_with(&canon_rb_root) || !canon_backup.is_file() {
+        return;
+    }
+
+    let cur_exe_norm = std::env::current_exe()
+        .ok()
+        .map(|p| crate::autostart::normalize_windows_exe_path(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let target_norm = crate::autostart::normalize_windows_exe_path(&manifest.target_exe);
+    if cur_exe_norm.is_empty() || !cur_exe_norm.eq_ignore_ascii_case(&target_norm) {
+        return;
+    }
+
+    let mut magic = [0u8; 2];
+    if fs::File::open(&canon_backup)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_err()
+        || &magic != b"MZ"
+    {
+        return;
+    }
+    let Ok((actual_sha, _)) = crate::ota_updater::compute_file_sha256_streaming(&canon_backup)
+    else {
+        return;
+    };
+    if actual_sha != manifest.backup_sha256.trim().to_ascii_lowercase() {
+        return;
+    }
+
+    let target_exe = PathBuf::from(&target_norm);
+    let Some(exe_dir) = target_exe.parent() else {
+        return;
+    };
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
+    let mut old_exe = exe_dir.join("kuku-remote-app.old.exe");
+    if fs::copy(&canon_backup, &dir_staging).is_err() {
+        return;
+    }
+    let _ = fs::remove_file(&old_exe);
+    if old_exe.exists() {
+        old_exe = exe_dir.join(format!("kuku-remote-app.old.{now_ms}.exe"));
+    }
+    if fs::rename(&target_exe, &old_exe).is_err() {
+        let _ = fs::remove_file(&dir_staging);
+        return;
+    }
+    if fs::rename(&dir_staging, &target_exe).is_err() {
+        let _ = fs::rename(&old_exe, &target_exe);
+        return;
+    }
+
+    let stamp_path = sys_root.join("service_stamp.json");
+    let stamp = serde_json::json!({
+        "version": manifest.from_version,
+        "exe": target_norm,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = fs::write(&stamp_path, bytes);
+    }
+    let _ = fs::remove_file(&manifest_path);
+
+    let done = crate::ota_rollback::WindowsRollbackDone {
+        ok: true,
+        restored_version: manifest.from_version,
+        detail: "restored via KuKuRemoteService".to_owned(),
+        at_ms: crate::ota_updater::now_epoch_ms(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&done) {
+        let tmp = handoff.join("ota_rollback_done.json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, handoff.join("ota_rollback_done.json"));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
@@ -1302,6 +1430,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     let mut logged_in_ticks: u32 = 0;
 
     while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+        process_pending_system_ota_rollback_request(&handoff);
         if let Some((h, _sid)) = worker_proc {
             let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
             if !alive {

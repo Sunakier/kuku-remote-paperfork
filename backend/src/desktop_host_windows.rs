@@ -4725,8 +4725,8 @@ fn create_virtual_display_internal(
     scale_percent: Option<u32>,
     allow_auto_install: bool,
 ) -> Result<String, String> {
-    let target_w = width.clamp(800, 3840);
-    let target_h = height.clamp(600, 2160);
+    let target_w = width.clamp(800, 7680);
+    let target_h = height.clamp(600, 4320);
     let target_hz = refresh_rate.clamp(30, 144);
 
     let already_tracked: std::collections::HashSet<String> = WIN_ATTACHED_VIRTUAL_OUTPUTS
@@ -6060,6 +6060,54 @@ fn find_windows_hidpi_promotion_mode(
         .min_by_key(|&(w, h)| (w as u64) * (h as u64))
 }
 
+fn normalize_mtt_vdd_custom_mode(width: u32, height: u32, preferred_hz: u32) -> (u32, u32, u32) {
+    let w = (width.clamp(800, 7680)) & !1;
+    let h = (height.clamp(600, 4320)) & !1;
+    let hz = preferred_hz.clamp(60, 144);
+    (w, h, hz)
+}
+
+fn should_inject_mtt_vdd_custom_mode(
+    exact_hz: u32,
+    is_virtual: bool,
+    wudf_registered: bool,
+) -> bool {
+    exact_hz == 0 && is_virtual && wudf_registered
+}
+
+fn enumerate_win_display_modes(
+    sz_dev: &[u16; 32],
+    match_w: u32,
+    match_h: u32,
+) -> (u32, Vec<(u32, u32, u32)>) {
+    let mut exact_hz: u32 = 0;
+    let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
+    for idx in 0..2048u32 {
+        let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+            dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                windows::core::PCWSTR(sz_dev.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut dm,
+            )
+            .as_bool()
+        };
+        if !ok {
+            break;
+        }
+        if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
+            if dm.dmPelsWidth == match_w && dm.dmPelsHeight == match_h {
+                exact_hz = exact_hz.max(dm.dmDisplayFrequency);
+            }
+            candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+        }
+    }
+    (exact_hz, candidates)
+}
+
 pub fn set_monitor_display_resolution(
     monitor: &DesktopMonitorInfo,
     width: u32,
@@ -6355,32 +6403,66 @@ pub fn set_monitor_display_resolution(
     }
 
     // Pick best matching mode + refresh rate (up to 144Hz+) for target `(req_w, req_h)`.
-    // If `(req_w, req_h)` is not an exact DEVMODEW (e.g. from Fit-Window mode), automatically
-    // snap to the closest usable aspect-ratio & pixel-density display mode.
+    // If `(req_w, req_h)` is not an exact DEVMODEW on an active `MttVDD` virtual monitor (e.g.
+    // foldable client match `2480x2200` / `2200x2480`), dynamically inject it into `vdd_settings.xml`
+    // and reload the driver before falling back to closest aspect-ratio & pixel-density snapping.
     let mut chosen_w = req_w;
     let mut chosen_h = req_h;
     unsafe {
-        let mut exact_hz: u32 = 0;
-        let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
-        for idx in 0..2048u32 {
-            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
-                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
-                windows::core::PCWSTR(sz_dev.as_ptr()),
-                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
-                &mut dm,
-            )
-            .as_bool()
-            {
-                break;
-            }
-            if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
-                if dm.dmPelsWidth == req_w && dm.dmPelsHeight == req_h {
-                    exact_hz = exact_hz.max(dm.dmDisplayFrequency);
+        let (mut exact_hz, mut candidates) = enumerate_win_display_modes(&sz_dev, req_w, req_h);
+
+        if should_inject_mtt_vdd_custom_mode(
+            exact_hz,
+            monitor.is_virtual,
+            crate::win_vdd::is_mtt_vdd_wudf_registered(),
+        ) {
+            let fallback_hz = candidates
+                .iter()
+                .map(|&(_, _, hz)| hz)
+                .max()
+                .unwrap_or(monitor.refresh_rate);
+            let (inj_w, inj_h, inj_hz) =
+                normalize_mtt_vdd_custom_mode(req_w, req_h, fallback_hz);
+            let desired_mtt_count = (enumerate_win_display_adapters_state()
+                .iter()
+                .filter(|(_, att, virt)| *att && *virt)
+                .count() as u32)
+                .clamp(1, 4);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.display",
+                &format!(
+                    "MttVDD missing mode {req_w}x{req_h}; dynamically injecting {inj_w}x{inj_h}@{inj_hz}Hz (count={desired_mtt_count})"
+                ),
+            );
+            if let Err(err) = crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
+                inj_w,
+                inj_h,
+                inj_hz,
+                desired_mtt_count,
+            ) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.display",
+                    &format!("MttVDD dynamic mode injection failed for {inj_w}x{inj_h}: {err}"),
+                );
+            } else {
+                for attempt in 0..8u8 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    let (refreshed_exact_hz, refreshed_candidates) =
+                        enumerate_win_display_modes(&sz_dev, inj_w, inj_h);
+                    if !refreshed_candidates.is_empty() {
+                        candidates = refreshed_candidates;
+                    }
+                    if refreshed_exact_hz > 0 {
+                        exact_hz = refreshed_exact_hz;
+                        chosen_w = inj_w;
+                        chosen_h = inj_h;
+                        break;
+                    }
                 }
-                candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
             }
         }
 
@@ -6778,6 +6860,22 @@ static WIN_PURE_GDI_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static LAST_REMOTE_POINTER_INJECT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static HOST_GUARD_DODGE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOST_GUARD_DODGE_RESTORE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOST_GUARD_DODGE_HOME_X: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static HOST_GUARD_DODGE_HOME_Y: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static HOST_GUARD_DODGE_LAST_HIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Clears any temporary remote-pointer dodge state (called when banner hides, moves manually,
+/// or re-anchors explicitly).
+pub fn clear_host_guard_dodge_state() {
+    HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+}
 
 /// Registers (or clears with `0`) the active `host-guard-banner` `HWND` so the Windows capture
 /// pipeline and remote `SendInput` auto-dodge keep the local security banner legible and tamper-proof.
@@ -6785,6 +6883,7 @@ pub fn register_host_guard_hwnd(hwnd: isize) {
     let prev = HOST_GUARD_HWND.swap(hwnd, Ordering::AcqRel);
     if hwnd == 0 || prev != hwnd {
         HOST_GUARD_EXCLUDED.store(false, Ordering::Release);
+        clear_host_guard_dodge_state();
     }
 }
 
@@ -10753,9 +10852,90 @@ fn is_secure_desktop_active_cached() -> bool {
     is_secure_desktop_active()
 }
 
-/// Synchronously dodges `host-guard-banner` to the opposite vertical work-area corner whenever a
-/// synthetic remote pointer event targets `[rect.left - 8, rect.right + 8] × [rect.top - 8, rect.bottom + 8]`,
-/// ensuring remote `SendInput` never clicks `[同意]`, `[立即断开]`, or drags the local guard banner.
+/// Returns `true` if `host-guard-banner` should remain dodged, or `false` once restored home or inactive.
+fn try_restore_dodged_host_guard_home(
+    ghwnd: *mut c_void,
+    now_ms: u64,
+    ptr_opt: Option<(i32, i32)>,
+) -> bool {
+    if !HOST_GUARD_DODGE_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    unsafe {
+        if ghwnd.is_null() || IsWindow(ghwnd) == 0 || IsWindowVisible(ghwnd) == 0 {
+            HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+            return false;
+        }
+        let mut rect: RECT = zeroed();
+        if GetWindowRect(ghwnd, &mut rect) == 0 {
+            HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+            return false;
+        }
+        let win_w = (rect.right - rect.left).max(80);
+        let win_h = (rect.bottom - rect.top).max(24);
+        let home_x = HOST_GUARD_DODGE_HOME_X.load(Ordering::Acquire);
+        let home_y = HOST_GUARD_DODGE_HOME_Y.load(Ordering::Acquire);
+
+        let cur_ptr = ptr_opt.or_else(|| {
+            let mut pt = POINT { x: 0, y: 0 };
+            (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y))
+        });
+        if let Some((px, py)) = cur_ptr
+            && px >= home_x.saturating_sub(16)
+            && px <= home_x.saturating_add(win_w).saturating_add(16)
+            && py >= home_y.saturating_sub(16)
+            && py <= home_y.saturating_add(win_h).saturating_add(16)
+        {
+            HOST_GUARD_DODGE_LAST_HIT_MS.store(now_ms, Ordering::Release);
+            return true;
+        }
+
+        let last_hit = HOST_GUARD_DODGE_LAST_HIT_MS.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last_hit) < 900 {
+            return true;
+        }
+
+        const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        let hwnd_topmost = (-1isize) as *mut c_void;
+        let hmon = MonitorFromWindow(ghwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFOEXW = zeroed();
+        mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+        let rc_work = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            mi.rc_work
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640),
+                bottom: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480),
+            }
+        };
+        let min_x = rc_work.left + 8;
+        let max_x = (rc_work.right - win_w - 12).max(min_x);
+        let min_y = rc_work.top + 8;
+        let max_y = (rc_work.bottom - win_h - 8).max(min_y);
+        let clamped_x = home_x.clamp(min_x, max_x);
+        let clamped_y = home_y.clamp(min_y, max_y);
+        let _ = SetWindowPos(
+            ghwnd,
+            hwnd_topmost,
+            clamped_x,
+            clamped_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+        false
+    }
+}
+
+/// Synchronously sidesteps `host-guard-banner` locally away from an incoming synthetic remote
+/// pointer targeting `[rect.left - 8, rect.right + 8] × [rect.top - 8, rect.bottom + 8]`, ensuring
+/// remote `SendInput` never clicks `[同意]`, `[立即断开]`, or drags the local guard banner, and
+/// restores the banner smoothly to its original top-right anchor once the pointer leaves.
 fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
     if cfg!(test) {
         return;
@@ -10765,6 +10945,10 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
         return;
     }
     let ghwnd = ghwnd_raw as *mut c_void;
+    let now_ms = win_monotonic_ms();
+    if HOST_GUARD_DODGE_ACTIVE.load(Ordering::Acquire) {
+        let _ = try_restore_dodged_host_guard_home(ghwnd, now_ms, Some((sx, sy)));
+    }
     unsafe {
         if IsWindow(ghwnd) == 0 || IsWindowVisible(ghwnd) == 0 {
             return;
@@ -10799,16 +10983,22 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
                 bottom: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480),
             }
         };
-        let mid_y = rc_work.top + (rc_work.bottom - rc_work.top) / 2;
-        let center_y = rect.top + win_h / 2;
-        let new_y = if center_y >= mid_y {
-            rc_work.top + 48
-        } else {
-            (rc_work.bottom - win_h - 16).max(rc_work.top + 8)
-        };
-        let min_x = rc_work.left + 16;
-        let max_x = (rc_work.right - win_w - 16).max(min_x);
-        let new_x = rect.left.clamp(min_x, max_x);
+        if !HOST_GUARD_DODGE_ACTIVE.swap(true, Ordering::AcqRel) {
+            HOST_GUARD_DODGE_HOME_X.store(rect.left, Ordering::Release);
+            HOST_GUARD_DODGE_HOME_Y.store(rect.top, Ordering::Release);
+        }
+        HOST_GUARD_DODGE_LAST_HIT_MS.store(now_ms, Ordering::Release);
+        let (new_x, new_y) = super::compute_host_guard_dodge_pos(
+            super::HostGuardWorkRect {
+                left: rc_work.left,
+                top: rc_work.top,
+                right: rc_work.right,
+                bottom: rc_work.bottom,
+            },
+            (rect.left, rect.top),
+            (win_w, win_h),
+            (sx, sy),
+        );
         let _ = SetWindowPos(
             ghwnd,
             hwnd_topmost,
@@ -10818,6 +11008,26 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
             0,
             SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        if !HOST_GUARD_DODGE_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let cur_raw = HOST_GUARD_HWND.load(Ordering::Acquire);
+                    if cur_raw == 0 {
+                        HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                        break;
+                    }
+                    if !try_restore_dodged_host_guard_home(
+                        cur_raw as *mut c_void,
+                        win_monotonic_ms(),
+                        None,
+                    ) {
+                        break;
+                    }
+                }
+                HOST_GUARD_DODGE_RESTORE_RUNNING.store(false, Ordering::Release);
+            });
+        }
     }
 }
 
@@ -15661,5 +15871,20 @@ mod win_unit_tests {
         assert_eq!(dxgi_transient_fail_backoff(3), std::time::Duration::from_secs(15));
         assert_eq!(dxgi_transient_fail_backoff(4), std::time::Duration::from_secs(30));
         assert_eq!(dxgi_transient_fail_backoff(25), std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn mtt_vdd_custom_mode_normalization_preserves_foldable_and_portrait_resolutions() {
+        assert_eq!(normalize_mtt_vdd_custom_mode(2480, 2200, 60), (2480, 2200, 60));
+        assert_eq!(normalize_mtt_vdd_custom_mode(2200, 2480, 120), (2200, 2480, 120));
+        assert_eq!(normalize_mtt_vdd_custom_mode(2160, 3840, 30), (2160, 3840, 60));
+        assert_eq!(normalize_mtt_vdd_custom_mode(2481, 2201, 240), (2480, 2200, 144));
+        assert_eq!(normalize_mtt_vdd_custom_mode(640, 480, 0), (800, 600, 60));
+        assert_eq!(normalize_mtt_vdd_custom_mode(9000, 5000, 90), (7680, 4320, 90));
+
+        assert!(should_inject_mtt_vdd_custom_mode(0, true, true));
+        assert!(!should_inject_mtt_vdd_custom_mode(60, true, true));
+        assert!(!should_inject_mtt_vdd_custom_mode(0, false, true));
+        assert!(!should_inject_mtt_vdd_custom_mode(0, true, false));
     }
 }

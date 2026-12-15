@@ -7,7 +7,7 @@
 
 [English](./README.md) | **简体中文** | [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 
-**KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.31 的老旧 Linux（含银河麒麟 / 统信 UOS）也能接入。
+**KuKu 远程** 是基于 **Rust** 构建的开源远程桌面，覆盖 **Windows、macOS、Linux、Android、iOS / iPadOS 与浏览器**：桌面画面最高 **144 Hz**，手机免 Root 远控，并提供**无需 SSH 的不断连远程终端**与面向 AI Agent 的 **MCP 网关**。另有纯 CPU 渲染的 **KuKu 远程 Lite 版**，让 Windows 7、macOS 11、glibc 2.28 的老旧 Linux（含统信 UOS 20 / 银河麒麟 V10 SP1）也能接入。
 
 > **为什么开源客户端？** 远控软件需要录屏、无障碍触控、系统服务与终端等最高级别权限，“敢不敢装”取决于透明度。我们将**全平台客户端**、底层协议库与 **[`kuku-relay` 中继服务端](https://github.com/kukuvm/kuku-relay)** 完整开源，所有官方安装包都由本仓库通过 GitHub Actions 从公开源码编译，并附带可校验的 **GitHub 构建溯源证明（Artifact Attestation）**。
 
@@ -39,7 +39,7 @@
 | 版本 | 运行平台 | 控制别人 | 被别人控制 | 适合场景 |
 |---|---|:---:|:---:|---|
 | **KuKu 远程**（完整版，Tauri 2 + React） | Windows 10/11、macOS 12.3+、Linux x64 / ARM64 | ✅ | ✅ | 想要全部能力：全景工作台、屏幕墙、终端、文件传输、工具箱、无线副屏 |
-| **KuKu 远程 Lite**（纯 CPU `cpui`，无 WebView） | Windows 7 SP1–11、macOS 11+、Linux glibc ≥ 2.31（Ubuntu 20.04、麒麟 V10、统信 UOS） | ✅ | ✅ | 老旧或受限电脑，无 WebView2 / WebKitGTK，资源占用极小 |
+| **KuKu 远程 Lite**（纯 CPU `cpui`，无 WebView） | Windows 7 SP1–11、macOS 11+、Linux glibc ≥ 2.28（统信 UOS 20、麒麟 V10 SP1、Debian 10+、Ubuntu 20.04+） | ✅ | ✅ | 老旧或受限电脑，无 WebView2 / WebKitGTK，资源占用极小 |
 | **Android**（`full` / `controller` / `agent`） | Android 10+ arm64 | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触） |
 | **iOS / iPadOS** | iOS 14+ | ✅ | 仅屏幕共享 | iPhone / iPad 主控，支持妙控键盘、分屏与桌面小组件 |
 | **网页版主控** | 现代浏览器（[web-remote.kukuvm.com](https://web-remote.kukuvm.com)） | ✅ | — | 借用或受管电脑上零安装使用 |
@@ -177,7 +177,7 @@
 |---|---|
 | Windows | Windows 7 SP1 – Windows 11 x64（含 Server 2008 R2+），无需 WebView2 |
 | macOS | macOS 11 Big Sur 及以上，Apple 芯片与 Intel |
-| Linux | x64 / ARM64，glibc ≥ 2.31 —— Ubuntu 20.04、Debian 11、银河麒麟 V10、统信 UOS；无需 GTK / WebKitGTK |
+| Linux | x64 / ARM64，glibc ≥ 2.28 —— 统信 UOS 20、银河麒麟 V10 SP1、Debian 10+、Ubuntu 20.04+；无需 GTK / WebKitGTK |
 
 <table>
   <tr>
@@ -248,7 +248,7 @@
 | Linux ARM64 | `KuKu-Remote-linux-aarch64.AppImage` / `KuKu-Remote-linux-arm64.deb` | 主控 + 被控 |
 | **Lite** —— Windows 7 SP1+ x64 | `KuKu-Remote-Lite-windows-x64.exe` | 单文件，无需 WebView2 |
 | **Lite** —— macOS 11+ | `KuKu-Remote-Lite-<ver>-arm64.dmg` / `KuKu-Remote-Lite-<ver>-x64.dmg`（另有 `.tar.gz`） | Apple 芯片 / Intel |
-| **Lite** —— Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb`（另有 `.tar.gz`） | glibc ≥ 2.31，支持麒麟 V10 / 统信 UOS |
+| **Lite** —— Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb`（另有 `.tar.gz`） | glibc ≥ 2.28，支持统信 UOS 20 / 麒麟 V10 SP1 |
 | 无桌面守护端 | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | 单文件免安装，提供终端、文件与 MCP |
 | 命令行 | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` 与 `kuku mcp stdio` |
 | Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md) |

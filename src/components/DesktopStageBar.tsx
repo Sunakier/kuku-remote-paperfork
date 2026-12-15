@@ -11,6 +11,7 @@ import {
   remoteApi,
 } from "../api/remote";
 import { KrSelect } from "./KrSelect";
+import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -407,7 +408,6 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onCloseTab,
     onBackToDevices,
     streamStats,
-    hasFirstFrame,
     streamStale,
     sessionTrafficBytes,
     liveRttMs,
@@ -1312,19 +1312,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? Math.round(rttSamples.reduce((acc, v) => acc + v, 0) / rttSamples.length)
       : effRtt;
   const maxRtt = rttSamples.reduce((m, v) => (v > m ? v : m), effRtt);
-  const isNetworkLagging = Boolean(
-    activeHost?.connected &&
-      hasFirstFrame &&
-      (streamStale ||
-        effRtt > 120 ||
-        autoEquilibriumTier >= 3 ||
-        pipelineDiag?.sessionState === "degraded")
-  );
-  // KuKu Pro 3-tier network state (`color-connect-state-high/mid/low`: <50ms #33DD36, 50-120ms #D1D100, >120ms #E63E2A)
+  // Decoupled link health indicator: artificial auto-equilibrium tiers on a healthy relay no longer force red bars.
   const signalBars: 1 | 2 | 3 =
-    !activeHost?.connected || streamStale || effRtt > 120 || autoEquilibriumTier >= 4
+    !activeHost?.connected ||
+    streamStale ||
+    effRtt > 150 ||
+    (autoEquilibriumTier >= 4 && (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
       ? 1
-      : isNetworkLagging || effRtt >= 50 || autoEquilibriumTier >= 2
+      : effRtt >= 65 ||
+        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
+        pipelineDiag?.sessionState === "degraded"
       ? 2
       : 3;
   const signalColor =
@@ -4535,7 +4532,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {t("stage.proHostMute")}
                           </Button>
                         )}
-                        {onToggleBlackout && (
+                        {onToggleBlackout &&
+                          supportsCaptureExcludedPrivacyBlackout(activeTarget, activeHost) && (
                           <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-chip-btn${blackoutEnabled ? " active" : ""}`}

@@ -1544,12 +1544,31 @@ export async function webInvoke<T>(
 
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
+    case "confirm_app_boot_healthy":
+    case "dismiss_auto_rollback_notice":
     case "set_mobile_system_bar_theme":
     case "set_mobile_keep_screen_awake":
     case "trigger_mobile_haptic":
     case "set_host_guard_collapsed":
     case "move_host_guard_window":
       return undefined as unknown as T;
+
+    case "get_ota_rollback_status":
+      return {
+        canRollback: false,
+        track: null,
+        fromVersion: null,
+        toVersion: null,
+        fromSource: null,
+        updatedAtMs: null,
+        allowRollback: true,
+        suppressedVersions: [],
+        autoRollbackNotice: null,
+        hasPendingFeedback: false,
+      } as unknown as T;
+
+    case "flush_pending_rollback_feedback":
+      return null as unknown as T;
 
     case "get_remote_frame_ws_port":
       return 0 as unknown as T;
@@ -2512,14 +2531,23 @@ export async function webInvoke<T>(
         if (matched.device_id === dev.device_id) {
           throw new Error("SELF_CONNECTION_FORBIDDEN");
         }
-        return (await openRelayConnectedSession(
+        const view = await openRelayConnectedSession(
           matched.device_id,
           securityPin,
           null,
           null,
           false,
           false
-        )) as unknown as T;
+        );
+        await upsertWebBookmark({
+          host_id: view.host_id,
+          host_name: view.host_name,
+          addr: `peer:${plan.lookupKey}`,
+          security_pin: securityPin,
+          peer_code: plan.lookupKey,
+          updated_at_ms: Date.now(),
+        });
+        return view as unknown as T;
       }
       return webInvoke<T>("connect_self_hosted_room_node", {
         wsUrl: plan.wsUrl,
@@ -2578,6 +2606,16 @@ export async function webInvoke<T>(
       if (connected.hostIdentityPubkeyHex) {
         savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);
       }
+      const cleanRoomDigits = roomId.replace(/\s+/g, "");
+      const isNumericPeer = /^\d{6,12}$/.test(cleanRoomDigits);
+      await upsertWebBookmark({
+        host_id: connected.view.host_id,
+        host_name: connected.view.host_name,
+        addr: isNumericPeer ? `peer:${cleanRoomDigits}` : fullUrl,
+        security_pin: securityPin,
+        ...(isNumericPeer ? { peer_code: cleanRoomDigits } : {}),
+        updated_at_ms: Date.now(),
+      });
       return connected.view as unknown as T;
     }
 
@@ -2677,6 +2715,7 @@ export async function webInvoke<T>(
           host_name: connected.view.host_name,
           addr: wsUrl,
           security_pin: securityPin,
+          updated_at_ms: Date.now(),
         });
       }
       return connected.view as unknown as T;

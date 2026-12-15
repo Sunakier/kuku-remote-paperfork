@@ -65,6 +65,7 @@ mod tests {
             addr: "192.168.1.10:17580".into(),
             security_pin: Some("123456".into()),
             host_identity_pubkey_hex: None,
+            ..Default::default()
         }];
         fs::write(
             dir.join("hosts.json"),

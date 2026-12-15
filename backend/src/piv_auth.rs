@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use kuku_proto::{
     DEFAULT_OFFICIAL_CLOUD_URL, DeviceTrustMode, MeshDeviceRegistration, PivChallengeRequest,
-    PivEnrollFinishRequest, PivRenewRequest, PivVerifyRequest, SyncPolicy, SyncPrefsV2Payload,
-    canonical_piv_auth_message, canonical_piv_enroll_message, derive_piv_portable_device_id,
-    hex_encode,
+    PivEnrollFinishRequest, PivRenewRequest, PivVerifyRequest, SyncKeyslotEntry, SyncPolicy,
+    SyncPrefsV2Payload, canonical_piv_auth_message, canonical_piv_enroll_message,
+    derive_piv_portable_device_id, hex_encode,
 };
 use kuku_remote::piv::{
     PivBootstrapSecretPayload, PivCardTransport, PivPresenceWatcher, PivSlot,
@@ -25,8 +25,8 @@ use kuku_remote::piv::{
     select_available_piv_slot_pair, verify_pin, write_printed_info, write_slot_cert_der,
 };
 use kuku_remote::portable::{
-    PIV_BINDING_META_FILE, PORTABLE_CONFIG_FILE, PORTABLE_DATA_SUBDIR, PORTABLE_VAULT_FILE,
-    PivBindingPublicMeta, PivBoundKeyMeta, PortableConfig, PortableModeStatus,
+    PIV_BINDING_META_FILE, PORTABLE_CONFIG_FILE, PORTABLE_DATA_SUBDIR, PORTABLE_PREFS_PUBLIC_FILE,
+    PORTABLE_VAULT_FILE, PivBindingPublicMeta, PivBoundKeyMeta, PortableConfig, PortableModeStatus,
     atomic_write_bytes_with_retry, is_portable_mode, is_read_only_portable, load_piv_binding_meta,
     portable_allow_host_mode, portable_config, portable_runtime_info, save_piv_binding_meta,
 };
@@ -34,12 +34,13 @@ use kuku_remote::sync::{
     VaultSyncBookmarkItem, VaultSyncDocument, VaultSyncRelayItem, build_sync_keyring,
     decode_32_hex, decode_base64_standard, merge_prefs_v2, merge_vault_sync_documents,
     new_random_32, open_sync_vault, rotate_sync_dek_for_remaining_slots, seal_sync_vault,
-    unwrap_sync_dek_with_passphrase, unwrap_sync_dek_with_piv,
+    set_pref_v2_field, unwrap_sync_dek_with_passphrase, unwrap_sync_dek_with_piv,
 };
-use kuku_remote::vault::{mlock_bytes, munlock_bytes};
+use kuku_remote::vault::{ZeroizingString, mlock_bytes, munlock_bytes};
 use kuku_remote::{
-    CloudClient, VaultPutResult, clear_cloud_session, now_epoch_ms, save_self_hosted_relays,
-    save_standby_self_hosted, spawn_cloud_mesh_agent, zeroize_bytes,
+    CloudClient, VaultPutResult, clear_cloud_session, clear_standby_self_hosted, now_epoch_ms,
+    save_saved_host_bookmarks, save_self_hosted_relays, save_standby_self_hosted,
+    spawn_cloud_mesh_agent, zeroize_bytes, zeroize_string,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -155,6 +156,11 @@ struct PivSecretRam {
     pending_dek_rotation: bool,
     prefs_v2: SyncPrefsV2Payload,
     deleted_tombstones: BTreeMap<String, u64>,
+    vault_keyslots: Vec<SyncKeyslotEntry>,
+    bookmark_timestamps: BTreeMap<String, u64>,
+    relay_timestamps: BTreeMap<String, u64>,
+    standby_updated_at_ms: u64,
+    network_proxy_updated_at_ms: u64,
     unlocked_key_id: Option<String>,
     unlocked_label: Option<String>,
     auth_slot: Option<PivSlot>,
@@ -167,7 +173,6 @@ struct PivSecretRam {
     lock_reason: Option<String>,
     last_sync_at_ms: u64,
     last_sync_error: Option<String>,
-    pin_session_cache: Option<String>,
 }
 
 impl PivSecretRam {
@@ -202,19 +207,34 @@ impl PivSecretRam {
     fn zeroize_all(&mut self, reason: Option<String>) {
         self.clear_vmk();
         self.clear_sync_dek();
-        if let Some(ref mut p) = self.pin_session_cache {
-            kuku_remote::zeroize_string(p);
-        }
-        self.pin_session_cache = None;
+        zeroize_string(&mut self.vault_id);
+        self.vault_revision = 0;
+        self.sync_revision = 0;
+        self.keyring_version = 0;
+        self.sync_policy = SyncPolicy::default();
+        self.pending_dek_rotation = false;
+        self.prefs_v2 = SyncPrefsV2Payload::default();
+        self.deleted_tombstones.clear();
+        self.vault_keyslots.clear();
+        self.bookmark_timestamps.clear();
+        self.relay_timestamps.clear();
+        self.standby_updated_at_ms = 0;
+        self.network_proxy_updated_at_ms = 0;
         self.unlocked_key_id = None;
         self.unlocked_label = None;
         self.auth_slot = None;
         self.km_slot = None;
         self.auth_pub_fp_hex = None;
+        if let Some(ref mut url) = self.cloud_base_url {
+            zeroize_string(url);
+        }
+        self.cloud_base_url = None;
         self.reader_name = None;
         self.atr_hex = None;
         self.locked = true;
         self.lock_reason = reason;
+        self.last_sync_at_ms = 0;
+        self.last_sync_error = None;
     }
 }
 
@@ -227,6 +247,7 @@ impl Drop for PivSecretRam {
 pub struct PivSessionController {
     ram: RwLock<PivSecretRam>,
     watcher: Mutex<Option<PivPresenceWatcher>>,
+    vault_write_lock: Mutex<()>,
     session_gen: AtomicU64,
 }
 
@@ -252,6 +273,7 @@ impl PivSessionController {
         Self {
             ram: RwLock::new(ram),
             watcher: Mutex::new(None),
+            vault_write_lock: Mutex::new(()),
             session_gen: AtomicU64::new(0),
         }
     }
@@ -376,6 +398,202 @@ pub fn detect_piv_card() -> PivDetectedCardView {
     }
 }
 
+pub async fn detect_piv_card_async() -> PivDetectedCardView {
+    tokio::task::spawn_blocking(detect_piv_card)
+        .await
+        .unwrap_or_else(|e| PivDetectedCardView {
+            present: false,
+            auth_slot: "9A".into(),
+            km_slot: "9D".into(),
+            error: Some(format!("PIV 探测线程异常: {e}")),
+            ..Default::default()
+        })
+}
+
+pub fn set_sync_pref_field_in_ram(state: &RemoteAppState, key: &str, val: serde_json::Value) {
+    if let Ok(mut ram) = state.piv.ram.write() {
+        set_pref_v2_field(&mut ram.prefs_v2, key, val, now_epoch_ms());
+    }
+}
+
+pub fn record_bookmark_timestamp(state: &RemoteAppState, host_id: &str, ts_ms: u64) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.bookmark_timestamps.insert(clean.to_owned(), ts_ms);
+        ram.deleted_tombstones.remove(&format!("bm:{clean}"));
+    }
+}
+
+pub fn record_bookmark_tombstone(state: &RemoteAppState, host_id: &str) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.bookmark_timestamps.remove(clean);
+        ram.deleted_tombstones
+            .insert(format!("bm:{clean}"), now_epoch_ms());
+    }
+}
+
+pub fn record_relay_timestamp(state: &RemoteAppState, relay_id: &str, ts_ms: u64) {
+    let clean = relay_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.relay_timestamps.insert(clean.to_owned(), ts_ms);
+        ram.deleted_tombstones.remove(&format!("relay:{clean}"));
+    }
+}
+
+pub fn record_relay_tombstone(state: &RemoteAppState, relay_id: &str) {
+    let clean = relay_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.relay_timestamps.remove(clean);
+        ram.deleted_tombstones
+            .insert(format!("relay:{clean}"), now_epoch_ms());
+    }
+}
+
+pub fn record_standby_updated_now(state: &RemoteAppState) {
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.standby_updated_at_ms = now_epoch_ms();
+    }
+}
+
+pub fn record_network_proxy_updated_now(state: &RemoteAppState) {
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.network_proxy_updated_at_ms = now_epoch_ms();
+    }
+}
+
+pub fn persist_portable_vault_if_writable(state: &RemoteAppState) -> Result<(), String> {
+    if !is_portable_mode() || is_read_only_portable() {
+        return Ok(());
+    }
+    let _write_guard = state
+        .piv
+        .vault_write_lock
+        .lock()
+        .map_err(|_| "vault write lock poisoned".to_owned())?;
+
+    let bookmarks = state
+        .bookmarks
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "bookmarks lock poisoned".to_owned())?;
+    let self_hosted_relays = state
+        .self_hosted_relays
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "self_hosted_relays lock poisoned".to_owned())?;
+    let standby_self_hosted = state
+        .standby_sh_config
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "standby_sh_config lock poisoned".to_owned())?;
+    let network_proxy = state
+        .network_proxy
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "network_proxy lock poisoned".to_owned())?;
+    let ui_prefs_json = state
+        .ui_preferences
+        .read()
+        .ok()
+        .and_then(|g| serde_json::to_string(&*g).ok());
+    let cached_lease = state
+        .account
+        .read()
+        .ok()
+        .and_then(|a| a.lease.clone());
+
+    let (vault_id, next_rev, keyslots, vmk, mut payload) = {
+        let ram = state
+            .piv
+            .ram
+            .read()
+            .map_err(|_| "PIV RAM lock poisoned".to_owned())?;
+        if ram.locked {
+            return Ok(());
+        }
+        let Some(vmk) = ram.vmk else {
+            return Ok(());
+        };
+        if ram.vault_keyslots.is_empty() {
+            return Ok(());
+        }
+        let next_rev = ram.vault_revision.saturating_add(1);
+        let payload = kuku_remote::piv::PortableVaultPayload {
+            bookmarks,
+            self_hosted_relays,
+            standby_self_hosted,
+            network_proxy,
+            port_mapping_rules_json: None,
+            ui_preferences_json: ui_prefs_json,
+            cached_lease,
+            cloud_base_url: ram.cloud_base_url.clone(),
+            prefs_v2: ram.prefs_v2.clone(),
+            sync_dek_hex: ram.sync_dek.map(|k| hex_encode(&k)),
+            sync_revision: ram.sync_revision,
+            deleted_tombstones: ram.deleted_tombstones.clone(),
+            updated_at_ms: now_epoch_ms(),
+        };
+        (
+            ram.vault_id.clone(),
+            next_rev,
+            ram.vault_keyslots.clone(),
+            vmk,
+            payload,
+        )
+    };
+
+    let sealed_res = seal_portable_vault_bytes(&vault_id, next_rev, keyslots, &vmk, &payload);
+    if let Some(ref mut dek_hex) = payload.sync_dek_hex {
+        zeroize_string(dek_hex);
+    }
+    let sealed = sealed_res?;
+    atomic_write_bytes_with_retry(&state.data_dir.join(PORTABLE_VAULT_FILE), &sealed)?;
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.vault_revision = ram.vault_revision.max(next_rev);
+    }
+    Ok(())
+}
+
+fn apply_synced_ui_prefs_and_emit(
+    state: &RemoteAppState,
+    prefs_v2: &SyncPrefsV2Payload,
+    vault_ui_prefs_json: Option<&str>,
+) {
+    let updated_prefs = {
+        let mut guard = match state.ui_preferences.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(raw_json) = vault_ui_prefs_json
+            && let Ok(parsed) = serde_json::from_str::<crate::UiPreferencesView>(raw_json)
+        {
+            *guard = parsed;
+        }
+        crate::apply_prefs_v2_to_ui_prefs(&mut guard, prefs_v2);
+        guard.clone()
+    };
+    if is_portable_mode() && !is_read_only_portable() {
+        crate::persist_portable_public_ui_prefs(&state.data_dir, &updated_prefs);
+    }
+    state.ui_port().emit_json(
+        "kuku-ui-preferences-updated",
+        serde_json::to_value(&updated_prefs).unwrap_or_default(),
+    );
+}
+
 pub fn lock_and_zeroize(state: &RemoteAppState, reason: &str) {
     state.piv.session_gen.fetch_add(1, Ordering::SeqCst);
     state.piv.stop_watcher();
@@ -400,22 +618,62 @@ pub fn lock_and_zeroize(state: &RemoteAppState, reason: &str) {
 
     if let Ok(mut acc) = state.account.write() {
         if let Some(ref mut tok) = acc.access_token {
-            kuku_remote::zeroize_string(tok);
+            zeroize_string(tok);
         }
         if let Some(ref mut rtok) = acc.refresh_token {
-            kuku_remote::zeroize_string(rtok);
+            zeroize_string(rtok);
         }
         *acc = AccountSessionView::default();
     }
     if let Ok(mut bms) = state.bookmarks.write() {
         for bm in bms.iter_mut() {
             if let Some(ref mut pin) = bm.security_pin {
-                kuku_remote::zeroize_string(pin);
+                zeroize_string(pin);
             }
         }
         bms.clear();
     }
-    if is_portable_mode() {
+    if let Ok(mut relays) = state.self_hosted_relays.write() {
+        for r in relays.iter_mut() {
+            if let Some(ref mut tok) = r.access_token {
+                zeroize_string(tok);
+            }
+        }
+        relays.clear();
+    }
+    if let Ok(mut standby) = state.standby_sh_config.write() {
+        if let Some(ref mut cfg) = *standby
+            && let Some(ref mut tok) = cfg.access_token
+        {
+            zeroize_string(tok);
+        }
+        *standby = None;
+    }
+    if let Ok(mut proxy) = state.network_proxy.write() {
+        zeroize_string(&mut proxy.custom_url);
+        *proxy = Default::default();
+    }
+    kuku_remote::system_proxy::set_user_proxy_override(Default::default());
+    if let Ok(mut pending) = state.pending_auth_sealed_pins.lock() {
+        for (sealed, _) in pending.values_mut() {
+            zeroize_string(sealed);
+        }
+        pending.clear();
+    }
+    if let Ok(mut grace) = state.handoff_grace.lock() {
+        grace.clear();
+    }
+    if let Ok(mut prefs) = state.ui_preferences.write() {
+        if let Some(ref mut rid) = prefs.preferred_self_hosted_relay_id {
+            zeroize_string(rid);
+        }
+        *prefs = crate::UiPreferencesView::default();
+        crate::apply_ui_preferences_runtime(&prefs);
+    }
+    if is_portable_mode()
+        && !is_read_only_portable()
+        && state.data_dir.join("cloud_session.json").exists()
+    {
         clear_cloud_session(&state.data_dir);
     }
     if let Ok(mut ram) = state.piv.ram.write() {
@@ -443,36 +701,230 @@ fn clear_system_clipboard_best_effort() {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "echo.|clip"])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Set-Clipboard -Value $null",
+            ])
             .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::process::Command::new("wl-copy")
+            .arg("--clear")
+            .spawn()
+            .is_err()
+        {
+            let _ = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "/dev/null"])
+                .spawn();
+        }
     }
 }
 
 pub async fn unlock_with_piv(
     state: &RemoteAppState,
     host: Arc<dyn PivStateHost>,
-    req: PivUnlockRequest,
+    mut req: PivUnlockRequest,
 ) -> Result<PivRuntimeStatusView, String> {
     let cfg = portable_config();
-    let (_ctx, mut card) = connect_first_piv_card()?
-        .ok_or_else(|| "请先插入已绑定的硬件安全密钥".to_owned())?;
-    verify_pin(&mut card, &req.pin, cfg.pin_retry_guard_threshold, req.force_retry)?;
-
-    let reader_name = card.reader_name().to_owned();
-    let atr_hex = card.atr_hex();
-
-    let (pair, parsed_cert) = find_enrolled_kuku_slot(&mut card)?
-        .ok_or_else(|| "当前安全密钥未写入 KuKu 远控 PIV 身份证书".to_owned())?;
-    let key_id = parsed_cert.key_id.clone();
-
-    let mut cloud_url = req
+    let pin_z = ZeroizingString::new(std::mem::take(&mut req.pin));
+    let passphrase_z = req.passphrase_opt.take().map(ZeroizingString::new);
+    let force_retry = req.force_retry;
+    let cloud_url_override = req
         .cloud_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let vault_path = state.data_dir.join(PORTABLE_VAULT_FILE);
+    let threshold = cfg.pin_retry_guard_threshold;
+
+    struct UnlockCardStep1 {
+        reader_name: String,
+        atr_hex: String,
+        pair: kuku_remote::piv::PivSlotPair,
+        parsed_cert: kuku_remote::piv::ParsedKukuPivCert,
+        opened_vault: Option<(
+            [u8; 32],
+            kuku_remote::piv::PortableVaultHeader,
+            kuku_remote::piv::PortableVaultPayload,
+        )>,
+        boot_secret: Option<PivBootstrapSecretPayload>,
+        pin_z: ZeroizingString,
+    }
+
+    let step1 = tokio::task::spawn_blocking(move || -> Result<UnlockCardStep1, String> {
+        let (_ctx, mut card) = connect_first_piv_card()?
+            .ok_or_else(|| "请先插入已绑定的硬件安全密钥".to_owned())?;
+        verify_pin(&mut card, &pin_z, threshold, force_retry)?;
+
+        let reader_name = card.reader_name().to_owned();
+        let atr_hex = card.atr_hex();
+        let (pair, parsed_cert) = find_enrolled_kuku_slot(&mut card)?
+            .ok_or_else(|| "当前安全密钥未写入 KuKu 远控 PIV 身份证书".to_owned())?;
+
+        let mut opened_vault = None;
+        let mut boot_secret = None;
+        if vault_path.is_file() {
+            let raw = std::fs::read(&vault_path)
+                .map_err(|e| format!("读取便携保险库 vault.enc 失败: {e}"))?;
+            opened_vault = Some(open_portable_vault_with_piv(
+                &mut card,
+                &parsed_cert.key_id,
+                pair.km_slot,
+                &raw,
+            )?);
+        } else if let Ok(Some(raw_boot)) = read_printed_info(&mut card)
+            && let Ok((_kid, boot)) = open_piv_bootstrap_envelope(&mut card, &raw_boot)
+        {
+            boot_secret = Some(boot);
+        }
+        drop(card);
+        Ok(UnlockCardStep1 {
+            reader_name,
+            atr_hex,
+            pair,
+            parsed_cert,
+            opened_vault,
+            boot_secret,
+            pin_z,
+        })
+    })
+    .await
+    .map_err(|e| format!("PIV 解锁线程异常: {e}"))??;
+
+    let UnlockCardStep1 {
+        reader_name,
+        atr_hex,
+        pair,
+        parsed_cert,
+        opened_vault,
+        boot_secret,
+        pin_z,
+    } = step1;
+    let key_id = parsed_cert.key_id.clone();
+
+    let mut primary_cloud_url = cloud_url_override
+        .clone()
         .unwrap_or_else(|| parsed_cert.cloud_url.clone());
+    let mut fallback_cloud_urls: Vec<String> = Vec::new();
+
+    if let Some((_, _, ref payload)) = opened_vault
+        && let Some(ref u) = payload.cloud_base_url
+        && !u.trim().is_empty()
+        && cloud_url_override.is_none()
+    {
+        primary_cloud_url = u.clone();
+    } else if let Some(ref boot) = boot_secret
+        && cloud_url_override.is_none()
+    {
+        if !boot.cloud_base_url.trim().is_empty() {
+            primary_cloud_url = boot.cloud_base_url.clone();
+        }
+        fallback_cloud_urls = boot.fallback_cloud_urls.clone();
+    }
+    if primary_cloud_url.trim().is_empty() {
+        primary_cloud_url = DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
+    }
+
+    let mut candidate_urls = vec![primary_cloud_url.clone()];
+    if cloud_url_override.is_none() {
+        for fb in fallback_cloud_urls {
+            let trimmed = fb.trim().trim_end_matches('/').to_owned();
+            if !trimmed.is_empty() && !candidate_urls.iter().any(|u| u == &trimmed) {
+                candidate_urls.push(trimmed);
+            }
+        }
+    }
+
+    // Branch B: Online anti-phishing challenge-response login using hardware Slot 9A/82
+    // Drop `card` before every network `.await` and run PC/SC signing in `spawn_blocking`.
+    let portable_did = derive_piv_portable_device_id(&key_id);
+    let mut client_nonce_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut client_nonce_bytes);
+    let client_nonce = hex_encode(&client_nonce_bytes);
+
+    let mut selected_cloud_url = primary_cloud_url.clone();
+    let mut challenge_res: Result<(String, kuku_proto::PivChallengeResponse), String> =
+        Err("no candidate cloud URL".to_owned());
+    for cand_url in &candidate_urls {
+        let client = CloudClient::new(cand_url);
+        match client
+            .piv_challenge(&PivChallengeRequest {
+                key_id: key_id.clone(),
+                portable_device_id: portable_did.clone(),
+                client_nonce: client_nonce.clone(),
+            })
+            .await
+        {
+            Ok(ch) => {
+                selected_cloud_url = cand_url.clone();
+                challenge_res = Ok((cand_url.clone(), ch));
+                break;
+            }
+            Err(e) => {
+                challenge_res = Err(e);
+            }
+        }
+    }
+
+    let online_res = match challenge_res {
+        Ok((eff_url, ch)) => {
+            let auth_msg = canonical_piv_auth_message(
+                &eff_url,
+                &ch.challenge_id,
+                &ch.server_nonce,
+                &client_nonce,
+                &portable_did,
+                &parsed_cert.pub_fp_hex,
+            );
+            let auth_slot = pair.auth_slot;
+            let pin_bytes_for_sign = ZeroizingString::new(pin_z.as_ref().to_owned());
+            let sig_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let (_ctx, mut card) = connect_first_piv_card()?
+                    .ok_or_else(|| "安全密钥在挑战签名期间被拔出".to_owned())?;
+                let sig = match card.sign_piv_message(auth_slot, auth_msg.as_bytes()) {
+                    Ok(sig) => sig,
+                    Err(err) if err.contains("6982") => {
+                        verify_pin(&mut card, &pin_bytes_for_sign, threshold, force_retry)?;
+                        card.sign_piv_message(auth_slot, auth_msg.as_bytes())?
+                    }
+                    Err(err) => return Err(err),
+                };
+                drop(card);
+                Ok(sig)
+            })
+            .await
+            .map_err(|e| format!("PIV 签名线程异常: {e}"))?;
+
+            match sig_res {
+                Ok(sig_bytes) => {
+                    let host_label = format!("KuKu 便携密钥 · {}", crate::detect_local_device_name());
+                    CloudClient::new(&eff_url)
+                        .piv_verify(&PivVerifyRequest {
+                            challenge_id: ch.challenge_id,
+                            key_id: key_id.clone(),
+                            portable_device_id: portable_did.clone(),
+                            client_nonce,
+                            signature_hex: hex_encode(&sig_bytes),
+                            host_label,
+                            os_platform: current_os_label().to_owned(),
+                            public_key_hex: state.device_pubkey_hex.clone(),
+                            trust_mode: DeviceTrustMode::PivPortable,
+                        })
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
 
     let mut unlocked_vmk: Option<[u8; 32]> = None;
     let mut unlocked_sync_dek: Option<[u8; 32]> = None;
@@ -481,34 +933,55 @@ pub async fn unlock_with_piv(
     let mut sync_rev = 0u64;
     let mut prefs_v2 = SyncPrefsV2Payload::default();
     let mut deleted_tombstones = BTreeMap::new();
+    let mut vault_keyslots = Vec::new();
+    let mut bookmark_timestamps = BTreeMap::new();
+    let mut relay_timestamps = BTreeMap::new();
+    let mut vault_ui_prefs_json: Option<String> = None;
 
-    // Branch A: Open local U-disk `./kuku-data/vault.enc` if present
-    let vault_path = state.data_dir.join(PORTABLE_VAULT_FILE);
-    if vault_path.is_file() {
-        let raw = std::fs::read(&vault_path)
-            .map_err(|e| format!("读取便携保险库 vault.enc 失败: {e}"))?;
-        let (vmk, hdr, payload) = open_portable_vault_with_piv(&mut card, &key_id, pair.km_slot, &raw)?;
+    if let Some((vmk, hdr, payload)) = opened_vault {
         unlocked_vmk = Some(vmk);
         vault_id = hdr.vault_id;
         vault_rev = hdr.revision;
+        vault_keyslots = hdr.keyslots;
         sync_rev = payload.sync_revision;
         prefs_v2 = payload.prefs_v2.clone();
         deleted_tombstones = payload.deleted_tombstones.clone();
-        if let Some(ref u) = payload.cloud_base_url
-            && !u.trim().is_empty()
-            && req.cloud_url_override.is_none()
-        {
-            cloud_url = u.clone();
-        }
+        vault_ui_prefs_json = payload.ui_preferences_json.clone();
+
         if let Some(ref dek_hex) = payload.sync_dek_hex
             && let Ok(dek) = decode_32_hex(dek_hex)
         {
             unlocked_sync_dek = Some(dek);
         }
+
+        let ts_fallback = payload.updated_at_ms.max(1);
+        for bm in &payload.bookmarks {
+            bookmark_timestamps.insert(bm.host_id.clone(), ts_fallback);
+        }
+        for r in &payload.self_hosted_relays {
+            let r_ts = if r.updated_at_ms > 0 {
+                r.updated_at_ms
+            } else {
+                ts_fallback
+            };
+            relay_timestamps.insert(r.id.clone(), r_ts);
+        }
+
         if let Ok(mut bms) = state.bookmarks.write() {
             *bms = payload.bookmarks.clone();
         }
-        if !is_read_only_portable() {
+        if let Ok(mut relays) = state.self_hosted_relays.write() {
+            *relays = payload.self_hosted_relays.clone();
+        }
+        if let Ok(mut standby) = state.standby_sh_config.write() {
+            *standby = payload.standby_self_hosted.clone();
+        }
+        if let Ok(mut proxy) = state.network_proxy.write() {
+            *proxy = payload.network_proxy.clone();
+        }
+        kuku_remote::system_proxy::set_user_proxy_override(payload.network_proxy.clone());
+
+        if !is_portable_mode() {
             let _ = save_self_hosted_relays(&state.data_dir, &payload.self_hosted_relays);
             if let Some(ref standby) = payload.standby_self_hosted {
                 let _ = save_standby_self_hosted(&state.data_dir, standby);
@@ -519,64 +992,7 @@ pub async fn unlock_with_piv(
         {
             kuku_remote::set_active_cloud_lease(Some(lease.clone()));
         }
-    } else if let Ok(Some(raw_boot)) = read_printed_info(&mut card)
-        && let Ok((_kid, boot)) = open_piv_bootstrap_envelope(&mut card, &raw_boot)
-        && req.cloud_url_override.is_none()
-        && !boot.cloud_base_url.trim().is_empty()
-    {
-        // Key-Only Roaming (`docs/22` §4.3): recovered cloud origin from 0x5FC109!
-        cloud_url = boot.cloud_base_url;
     }
-
-    if cloud_url.trim().is_empty() {
-        cloud_url = DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
-    }
-
-    // Branch B: Online anti-phishing challenge-response login using hardware Slot 9A/82
-    let portable_did = derive_piv_portable_device_id(&key_id);
-    let mut client_nonce_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut client_nonce_bytes);
-    let client_nonce = hex_encode(&client_nonce_bytes);
-
-    let cloud_client = CloudClient::new(&cloud_url);
-    let online_res = match cloud_client
-        .piv_challenge(&PivChallengeRequest {
-            key_id: key_id.clone(),
-            portable_device_id: portable_did.clone(),
-            client_nonce: client_nonce.clone(),
-        })
-        .await
-    {
-        Ok(ch) => {
-            let auth_msg = canonical_piv_auth_message(
-                &cloud_url,
-                &ch.challenge_id,
-                &ch.server_nonce,
-                &client_nonce,
-                &portable_did,
-                &parsed_cert.pub_fp_hex,
-            );
-            let sig_bytes = card.sign_piv_message(pair.auth_slot, auth_msg.as_bytes())?;
-            let host_label = format!("KuKu 便携密钥 · {}", crate::detect_local_device_name());
-            let login_resp = cloud_client
-                .piv_verify(&PivVerifyRequest {
-                    challenge_id: ch.challenge_id,
-                    key_id: key_id.clone(),
-                    portable_device_id: portable_did.clone(),
-                    client_nonce,
-                    signature_hex: hex_encode(&sig_bytes),
-                    host_label,
-                    os_platform: current_os_label().to_owned(),
-                    public_key_hex: state.device_pubkey_hex.clone(),
-                    trust_mode: DeviceTrustMode::PivPortable,
-                })
-                .await?;
-            Ok(login_resp)
-        }
-        Err(e) => Err(e),
-    };
-
-    drop(card);
 
     let binding_label = load_piv_binding_meta(&state.data_dir)
         .and_then(|m| {
@@ -602,29 +1018,33 @@ pub async fn unlock_with_piv(
         ram.vault_id = vault_id;
         ram.vault_revision = vault_rev;
         ram.sync_revision = sync_rev;
-        ram.prefs_v2 = prefs_v2;
+        ram.prefs_v2 = prefs_v2.clone();
         ram.deleted_tombstones = deleted_tombstones;
+        ram.vault_keyslots = vault_keyslots;
+        ram.bookmark_timestamps = bookmark_timestamps;
+        ram.relay_timestamps = relay_timestamps;
         ram.unlocked_key_id = Some(key_id.clone());
         ram.unlocked_label = binding_label;
         ram.auth_slot = Some(pair.auth_slot);
         ram.km_slot = Some(pair.km_slot);
         ram.auth_pub_fp_hex = Some(parsed_cert.pub_fp_hex.clone());
-        ram.cloud_base_url = Some(cloud_url.clone());
+        ram.cloud_base_url = Some(selected_cloud_url.clone());
         ram.reader_name = Some(reader_name.clone());
         ram.atr_hex = Some(atr_hex.clone());
-        ram.pin_session_cache = Some(req.pin.clone());
         ram.locked = false;
         ram.lock_reason = None;
     }
 
+    apply_synced_ui_prefs_and_emit(state, &prefs_v2, vault_ui_prefs_json.as_deref());
+
     match online_res {
         Ok(login_resp) => {
-            activate_piv_online_session(state, login_resp, &cloud_url, &portable_did);
+            activate_piv_online_session(state, login_resp, &selected_cloud_url, &portable_did);
             // Perform initial Two-Plane Sync (best-effort)
             if let Err(sync_err) = trigger_two_plane_sync_with_pin_host(
                 state,
-                req.passphrase_opt.as_deref(),
-                Some(&req.pin),
+                passphrase_z.as_ref().map(|s| s.as_str()),
+                Some(pin_z.as_ref()),
             )
             .await
                 && let Ok(mut ram) = state.piv.ram.write()
@@ -635,6 +1055,8 @@ pub async fn unlock_with_piv(
         Err(offline_err) => {
             // Allow offline / LAN-only unlock when local vault.enc was decrypted
             if unlocked_vmk.is_none() {
+                drop(pin_z);
+                drop(passphrase_z);
                 lock_and_zeroize(state, &format!("PIV 云端鉴权失败且无本地便携库: {offline_err}"));
                 return Err(offline_err);
             }
@@ -643,6 +1065,8 @@ pub async fn unlock_with_piv(
             }
         }
     }
+    drop(pin_z);
+    drop(passphrase_z);
 
     // Start PC/SC presence watchdog (`<300ms` hardware removal lock)
     let gen_id = state.piv.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -697,6 +1121,7 @@ fn activate_piv_online_session(
         krp_port: 0,
         lan_addrs: Vec::new(),
         wan_addrs: Vec::new(),
+        wol_enabled: false,
         wol_macs: Vec::new(),
         wol_broadcast_addrs: Vec::new(),
         requires_pin: false,
@@ -785,13 +1210,24 @@ async fn piv_background_maintenance_loop(host: Arc<dyn PivStateHost>, gen_id: u6
         let now = now_epoch_ms();
         if now.saturating_sub(last_renew_ms) >= 25 * 60 * 1000 {
             last_renew_ms = now;
-            if let Err(err) = silent_renew_piv_token_host(&*host).await
-                && (err.contains("吊销") || err.contains("revoked") || err.contains("401"))
-            {
-                host.access(&mut |state| {
-                    lock_and_zeroize(state, &format!("PIV 会话续期被拒绝: {err}"));
-                });
-                break;
+            if let Err(err) = silent_renew_piv_token_host(&*host).await {
+                if err.contains("吊销") || err.contains("revoked") || err.contains("401") {
+                    host.access(&mut |state| {
+                        lock_and_zeroize(state, &format!("PIV 会话续期被拒绝: {err}"));
+                    });
+                    break;
+                } else if err.contains("6982") || err.contains("PIN") {
+                    host.access(&mut |state| {
+                        if let Ok(mut ram) = state.piv.ram.write() {
+                            ram.last_sync_error = Some(err.clone());
+                        }
+                        let st = state.piv.status();
+                        state.ui_port().emit_json(
+                            "piv-status-updated",
+                            serde_json::to_value(&st).unwrap_or_default(),
+                        );
+                    });
+                }
             }
         }
     }
@@ -803,7 +1239,6 @@ struct RenewPrep {
     key_id: String,
     auth_slot: PivSlot,
     pub_fp: String,
-    pin_opt: Option<String>,
 }
 
 async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), String> {
@@ -818,7 +1253,6 @@ async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), Stri
                 key_id: ram.unlocked_key_id.clone().ok_or("no key_id")?,
                 auth_slot: ram.auth_slot.unwrap_or(PivSlot::Slot9A),
                 pub_fp: ram.auth_pub_fp_hex.clone().unwrap_or_default(),
-                pin_opt: ram.pin_session_cache.clone(),
             })
         })());
     });
@@ -828,7 +1262,6 @@ async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), Stri
         key_id,
         auth_slot,
         pub_fp,
-        pin_opt,
     } = prep.unwrap_or_else(|| Err("state unavailable".to_owned()))?;
     let portable_did = derive_piv_portable_device_id(&key_id);
     let mut cn = [0u8; 16];
@@ -851,14 +1284,24 @@ async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), Stri
         &portable_did,
         &pub_fp,
     );
-    let sig_bytes = {
+    let sig_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let (_ctx, mut card) = connect_first_piv_card()?
             .ok_or_else(|| "安全密钥已拔出".to_owned())?;
-        if let Some(pin) = pin_opt {
-            let _ = verify_pin(&mut card, &pin, 2, false);
-        }
-        card.sign_piv_message(auth_slot, msg.as_bytes())?
-    };
+        let sig = match card.sign_piv_message(auth_slot, msg.as_bytes()) {
+            Ok(sig) => sig,
+            Err(err) if err.contains("6982") => {
+                return Err(
+                    "硬件安全密钥 PIN 会话已失效 (SW=6982)，请重新验证 PIV PIN 以续期会话"
+                        .to_owned(),
+                );
+            }
+            Err(err) => return Err(err),
+        };
+        drop(card);
+        Ok(sig)
+    })
+    .await
+    .map_err(|e| format!("PIV 续期签名线程异常: {e}"))??;
 
     let renewed = client
         .piv_renew(
@@ -872,22 +1315,18 @@ async fn silent_renew_piv_token_host(host: &dyn PivStateHost) -> Result<(), Stri
         )
         .await?;
 
-    kuku_remote::set_active_cloud_lease(Some(renewed.lease.clone()));
     host.access(&mut |state| {
-        if let Ok(mut acc) = state.account.write() {
-            acc.access_token = Some(renewed.access_token.clone());
-            acc.lease = Some(renewed.lease.clone());
-            acc.policy = renewed.policy.clone();
-        }
+        activate_piv_online_session(state, renewed.clone(), &cloud_url, &portable_did);
     });
     Ok(())
 }
 
 pub async fn provision_portable_usb(
     state: &RemoteAppState,
-    req: PivProvisionRequest,
+    mut req: PivProvisionRequest,
 ) -> Result<String, String> {
-    let trimmed_pin = req.pin.trim();
+    let pin_z = ZeroizingString::new(std::mem::take(&mut req.pin));
+    let trimmed_pin = pin_z.trim().to_owned();
     if trimmed_pin.is_empty() || trimmed_pin == "123456" {
         return Err("安全红线：禁止使用出厂默认 PIV PIN (123456)，请先设置自定义 6–8 位 PIN".into());
     }
@@ -895,7 +1334,7 @@ pub async fn provision_portable_usb(
     if target_root.as_os_str().is_empty() {
         return Err("请指定便携 U 盘输出目录".into());
     }
-    let (user_id, access_token, cloud_url, bookmarks) = {
+    let (user_id, access_token, cloud_url, bookmarks, relays, standby, net_proxy, ui_prefs) = {
         let acc = state.account.read().map_err(|_| "account lock".to_owned())?;
         if !acc.signed_in {
             return Err("请先登录 KuKu 账号后再制作安全便携 U 盘".into());
@@ -920,37 +1359,58 @@ pub async fn provision_portable_usb(
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        (uid, tok, url, bms)
+        let rel = state
+            .self_hosted_relays
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let stby = state
+            .standby_sh_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let proxy = state
+            .network_proxy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let prefs = state
+            .ui_preferences
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (uid, tok, url, bms, rel, stby, proxy, prefs)
     };
 
     let client = CloudClient::new(&cloud_url);
     let enroll_start = client.piv_enroll_start(&access_token).await?;
 
-    let (slot_pair, skipped_corp, auth_pub, km_pub, pop_sig_hex, atr_hex) = {
-        let (_ctx, mut card) = connect_first_piv_card()?
-            .ok_or_else(|| "未检测到硬件安全密钥，请先插入 YubiKey / CanoKey / Nitrokey".to_owned())?;
-        verify_pin(&mut card, trimmed_pin, 2, false)?;
-        let (pair, skipped) = select_available_piv_slot_pair(&mut card)?;
-        let auth_pub = generate_p256_keypair(&mut card, pair.auth_slot)?;
-        let km_pub = generate_p256_keypair(&mut card, pair.km_slot)?;
-        let auth_pub_hex = hex_encode(&auth_pub);
-        let km_pub_hex = hex_encode(&km_pub);
-        let pop_msg = canonical_piv_enroll_message(
-            &user_id,
-            &enroll_start.enroll_nonce,
-            &auth_pub_hex,
-            &km_pub_hex,
-        );
-        let sig = card.sign_piv_message(pair.auth_slot, pop_msg.as_bytes())?;
-        (
-            pair,
-            skipped,
-            auth_pub,
-            km_pub,
-            hex_encode(&sig),
-            card.atr_hex(),
-        )
-    };
+    let pin_for_gen = ZeroizingString::new(trimmed_pin.clone());
+    let enroll_nonce_for_gen = enroll_start.enroll_nonce.clone();
+    let user_id_for_gen = user_id.clone();
+    let (slot_pair, skipped_corp, auth_pub, km_pub, pop_sig_hex, atr_hex) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (_ctx, mut card) = connect_first_piv_card()?
+                .ok_or_else(|| "未检测到硬件安全密钥，请先插入 YubiKey / CanoKey / Nitrokey".to_owned())?;
+            verify_pin(&mut card, pin_for_gen.trim(), 2, false)?;
+            let (pair, skipped) = select_available_piv_slot_pair(&mut card)?;
+            let auth_pub = generate_p256_keypair(&mut card, pair.auth_slot)?;
+            let km_pub = generate_p256_keypair(&mut card, pair.km_slot)?;
+            let auth_pub_hex = hex_encode(&auth_pub);
+            let km_pub_hex = hex_encode(&km_pub);
+            let pop_msg = canonical_piv_enroll_message(
+                &user_id_for_gen,
+                &enroll_nonce_for_gen,
+                &auth_pub_hex,
+                &km_pub_hex,
+            );
+            let sig = card.sign_piv_message(pair.auth_slot, pop_msg.as_bytes())?;
+            let atr = card.atr_hex();
+            drop(card);
+            Ok((pair, skipped, auth_pub, km_pub, hex_encode(&sig), atr))
+        })
+        .await
+        .map_err(|e| format!("PIV 密钥生成线程异常: {e}"))??;
 
     let finish = client
         .piv_enroll_finish(
@@ -990,13 +1450,20 @@ pub async fn provision_portable_usb(
     let sealed_boot =
         seal_piv_bootstrap_envelope(&key_id, slot_pair.km_slot, &km_pub, &boot_secret)?;
 
-    {
+    let pin_for_write = ZeroizingString::new(trimmed_pin);
+    let auth_slot_for_write = slot_pair.auth_slot;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let (_ctx, mut card) = connect_first_piv_card()?
             .ok_or_else(|| "写入证书时安全密钥连接中断".to_owned())?;
-        verify_pin(&mut card, trimmed_pin, 2, false)?;
-        write_slot_cert_der(&mut card, slot_pair.auth_slot, &cert_der)?;
+        verify_pin(&mut card, pin_for_write.trim(), 2, false)?;
+        write_slot_cert_der(&mut card, auth_slot_for_write, &cert_der)?;
         write_printed_info(&mut card, &sealed_boot)?;
-    }
+        drop(card);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("PIV 写卡线程异常: {e}"))??;
+    drop(pin_z);
 
     // Write portable config & encrypted `vault.enc` to target USB folder
     let cfg = PortableConfig {
@@ -1039,23 +1506,44 @@ pub async fn provision_portable_usb(
     }
 
     let now = now_epoch_ms();
-    let relays = kuku_remote::load_self_hosted_relays(&state.data_dir);
-    let standby = kuku_remote::load_standby_self_hosted(&state.data_dir);
-    let net_proxy = kuku_remote::vault::load_network_proxy_settings(&state.data_dir);
+    let mut bm_timestamps = BTreeMap::new();
+    for bm in &bookmarks {
+        bm_timestamps.insert(bm.host_id.clone(), now);
+    }
+    let mut rel_timestamps = BTreeMap::new();
+    for r in &relays {
+        rel_timestamps.insert(r.id.clone(), r.updated_at_ms.max(now));
+    }
 
-    let vault_payload = kuku_remote::piv::PortableVaultPayload {
+    let mut vault_payload = kuku_remote::piv::PortableVaultPayload {
         bookmarks: bookmarks.clone(),
         self_hosted_relays: relays.clone(),
         standby_self_hosted: standby.clone(),
         network_proxy: net_proxy.clone(),
+        ui_preferences_json: serde_json::to_string(&ui_prefs).ok(),
         cloud_base_url: Some(cloud_url.clone()),
         sync_dek_hex: Some(hex_encode(&sync_dek)),
         sync_revision: 1,
         updated_at_ms: now,
         ..Default::default()
     };
-    let vault_bytes = seal_portable_vault_bytes(&vault_id, 1, vmk_slots, &vmk, &vault_payload)?;
+    let vault_bytes_res =
+        seal_portable_vault_bytes(&vault_id, 1, vmk_slots.clone(), &vmk, &vault_payload);
+    if let Some(ref mut dek_hex) = vault_payload.sync_dek_hex {
+        zeroize_string(dek_hex);
+    }
+    let vault_bytes = vault_bytes_res?;
     atomic_write_bytes_with_retry(&usb_data_dir.join(PORTABLE_VAULT_FILE), &vault_bytes)?;
+
+    if let Ok(pub_json) = serde_json::to_vec_pretty(&serde_json::json!({
+        "language": ui_prefs.language,
+        "theme": ui_prefs.theme,
+    })) {
+        let _ = atomic_write_bytes_with_retry(
+            &usb_data_dir.join(PORTABLE_PREFS_PUBLIC_FILE),
+            &pub_json,
+        );
+    }
 
     let meta = PivBindingPublicMeta {
         schema_version: 1,
@@ -1116,8 +1604,27 @@ pub async fn provision_portable_usb(
             },
         );
     }
-    let sealed_sync = seal_sync_vault(&sync_dek, keyring.keyring_version, 0, &sync_doc, now)?;
+    let sealed_sync = seal_sync_vault(
+        &sync_dek,
+        keyring.keyring_version,
+        keyring.sync_policy,
+        0,
+        &sync_doc,
+        now,
+    )?;
     let _ = client.sync_put_vault(&access_token, 0, &sealed_sync).await?;
+
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.vault_keyslots = vmk_slots;
+        ram.bookmark_timestamps = bm_timestamps;
+        ram.relay_timestamps = rel_timestamps;
+        ram.standby_updated_at_ms = now;
+        ram.network_proxy_updated_at_ms = now;
+        ram.set_sync_dek(sync_dek);
+        ram.keyring_version = keyring.keyring_version;
+        ram.sync_policy = keyring.sync_policy;
+        ram.sync_revision = 1;
+    }
 
     let conflict_note = if skipped_corp {
         format!(
@@ -1184,6 +1691,7 @@ async fn trigger_two_plane_sync_with_pin_host(
         if let Ok(mut ram) = state.piv.ram.write() {
             ram.prefs_v2 = saved_prefs.clone();
         }
+        apply_synced_ui_prefs_and_emit(state, &saved_prefs, None);
     });
 
     // 2. Plane B: Keyring + Zero-Knowledge E2EE Vault Sync
@@ -1195,8 +1703,15 @@ async fn trigger_two_plane_sync_with_pin_host(
         ram_dek_opt: Option<[u8; 32]>,
         key_id_opt: Option<String>,
         km_slot: PivSlot,
-        data_dir: PathBuf,
         bookmarks_snapshot: Vec<kuku_remote::SavedHostBookmark>,
+        relays_snapshot: Vec<kuku_proto::SelfHostedRelayNode>,
+        standby_snapshot: Option<kuku_remote::StandbySelfHostedConfig>,
+        proxy_snapshot: kuku_remote::system_proxy::NetworkProxySettings,
+        bookmark_timestamps: BTreeMap<String, u64>,
+        relay_timestamps: BTreeMap<String, u64>,
+        deleted_tombstones: BTreeMap<String, u64>,
+        standby_updated_at_ms: u64,
+        network_proxy_updated_at_ms: u64,
     }
     let mut dek_prep: Option<Result<SyncDekPrep, String>> = None;
     host.access(&mut |state| {
@@ -1207,12 +1722,34 @@ async fn trigger_two_plane_sync_with_pin_host(
                 .read()
                 .map(|b| b.clone())
                 .unwrap_or_default();
+            let relays = state
+                .self_hosted_relays
+                .read()
+                .map(|r| r.clone())
+                .unwrap_or_default();
+            let standby = state
+                .standby_sh_config
+                .read()
+                .ok()
+                .and_then(|s| s.clone());
+            let proxy = state
+                .network_proxy
+                .read()
+                .map(|p| p.clone())
+                .unwrap_or_default();
             Ok(SyncDekPrep {
                 ram_dek_opt: ram.sync_dek,
                 key_id_opt: ram.unlocked_key_id.clone(),
                 km_slot: ram.km_slot.unwrap_or(PivSlot::Slot9D),
-                data_dir: state.data_dir.clone(),
                 bookmarks_snapshot: bms,
+                relays_snapshot: relays,
+                standby_snapshot: standby,
+                proxy_snapshot: proxy,
+                bookmark_timestamps: ram.bookmark_timestamps.clone(),
+                relay_timestamps: ram.relay_timestamps.clone(),
+                deleted_tombstones: ram.deleted_tombstones.clone(),
+                standby_updated_at_ms: ram.standby_updated_at_ms,
+                network_proxy_updated_at_ms: ram.network_proxy_updated_at_ms,
             })
         })());
     });
@@ -1220,8 +1757,15 @@ async fn trigger_two_plane_sync_with_pin_host(
         ram_dek_opt,
         key_id_opt,
         km_slot,
-        data_dir,
         bookmarks_snapshot,
+        relays_snapshot,
+        standby_snapshot,
+        proxy_snapshot,
+        bookmark_timestamps,
+        relay_timestamps,
+        deleted_tombstones,
+        standby_updated_at_ms,
+        network_proxy_updated_at_ms,
     } = dek_prep.unwrap_or_else(|| Err("state unavailable".to_owned()))?;
 
     let mut active_dek = if let Some(kr) = keyring_opt.as_ref() {
@@ -1232,13 +1776,21 @@ async fn trigger_two_plane_sync_with_pin_host(
         } else if let Some(pw) = passphrase_opt.map(str::trim).filter(|s| !s.is_empty()) {
             unwrap_sync_dek_with_passphrase(pw, kr)?
         } else {
-            let (_ctx, mut card) = connect_first_piv_card()?
-                .ok_or_else(|| "请插入安全密钥或输入云同步恢复口令以解封加密同步库".to_owned())?;
-            if let Some(pin) = pin_opt {
-                let _ = verify_pin(&mut card, pin, 2, false);
-            }
-            let kid = key_id_opt.as_deref().unwrap_or("");
-            unwrap_sync_dek_with_piv(&mut card, kid, km_slot, kr)?
+            let kr_for_piv = kr.clone();
+            let kid_owned = key_id_opt.clone().unwrap_or_default();
+            let pin_owned = pin_opt.map(|p| ZeroizingString::new(p.to_owned()));
+            tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
+                let (_ctx, mut card) = connect_first_piv_card()?
+                    .ok_or_else(|| "请插入安全密钥或输入云同步恢复口令以解封加密同步库".to_owned())?;
+                if let Some(ref pin) = pin_owned {
+                    let _ = verify_pin(&mut card, pin, 2, false);
+                }
+                let dek = unwrap_sync_dek_with_piv(&mut card, &kid_owned, km_slot, &kr_for_piv)?;
+                drop(card);
+                Ok(dek)
+            })
+            .await
+            .map_err(|e| format!("PIV 解封同步密钥线程异常: {e}"))??
         }
     } else {
         ram_dek_opt.unwrap_or_else(new_random_32)
@@ -1273,41 +1825,86 @@ async fn trigger_two_plane_sync_with_pin_host(
         .map(|k| k.sync_policy)
         .unwrap_or(SyncPolicy::PivOrPassphrase);
 
-    // Build local VaultSyncDocument snapshot
+    // Build local VaultSyncDocument snapshot using per-item timestamps & tombstones
+    let effective_proxy_opt =
+        if network_proxy_updated_at_ms == 0
+            && proxy_snapshot == kuku_remote::system_proxy::NetworkProxySettings::default()
+        {
+            None
+        } else {
+            Some(proxy_snapshot)
+        };
     let mut local_doc = VaultSyncDocument {
         schema_version: 1,
-        standby_self_hosted: kuku_remote::load_standby_self_hosted(&data_dir),
-        standby_updated_at_ms: now,
-        network_proxy: Some(kuku_remote::vault::load_network_proxy_settings(&data_dir)),
-        network_proxy_updated_at_ms: now,
+        standby_self_hosted: standby_snapshot,
+        standby_updated_at_ms,
+        network_proxy: effective_proxy_opt,
+        network_proxy_updated_at_ms,
         updated_at_ms: now,
         ..Default::default()
     };
     for bm in bookmarks_snapshot {
+        let ram_ts = bookmark_timestamps.get(&bm.host_id).copied().unwrap_or(0);
+        let ts = ram_ts.max(bm.updated_at_ms).max(1);
         local_doc.bookmarks.insert(
             bm.host_id.clone(),
             VaultSyncBookmarkItem {
                 bookmark: bm,
-                updated_at_ms: now,
+                updated_at_ms: ts,
                 deleted_at_ms: None,
             },
         );
     }
-    for r in kuku_remote::load_self_hosted_relays(&data_dir) {
+    for r in relays_snapshot {
+        let ts = relay_timestamps
+            .get(&r.id)
+            .copied()
+            .unwrap_or(r.updated_at_ms);
         local_doc.self_hosted_relays.insert(
             r.id.clone(),
             VaultSyncRelayItem {
                 relay: r,
-                updated_at_ms: now,
+                updated_at_ms: ts,
                 deleted_at_ms: None,
             },
         );
+    }
+    for (tomb_key, del_ts) in &deleted_tombstones {
+        if let Some(hid) = tomb_key.strip_prefix("bm:")
+            && !local_doc.bookmarks.contains_key(hid)
+        {
+            local_doc.bookmarks.insert(
+                hid.to_owned(),
+                VaultSyncBookmarkItem {
+                    bookmark: kuku_remote::SavedHostBookmark {
+                        host_id: hid.to_owned(),
+                        ..Default::default()
+                    },
+                    updated_at_ms: *del_ts,
+                    deleted_at_ms: Some(*del_ts),
+                },
+            );
+        } else if let Some(rid) = tomb_key.strip_prefix("relay:")
+            && !local_doc.self_hosted_relays.contains_key(rid)
+        {
+            local_doc.self_hosted_relays.insert(
+                rid.to_owned(),
+                VaultSyncRelayItem {
+                    relay: kuku_proto::SelfHostedRelayNode {
+                        id: rid.to_owned(),
+                        ..Default::default()
+                    },
+                    updated_at_ms: *del_ts,
+                    deleted_at_ms: Some(*del_ts),
+                },
+            );
+        }
     }
 
     let remote_vault = client.sync_get_vault(&access_token).await?;
     let mut expected_rev = remote_vault.as_ref().map(|v| v.revision).unwrap_or(0);
     let mut merged_doc = if let Some(ref rv) = remote_vault {
-        let remote_doc = open_sync_vault(&active_dek, rv)?;
+        let remote_doc = open_sync_vault(&active_dek, sync_policy, rv)?;
         merge_vault_sync_documents(&local_doc, &remote_doc)
     } else {
         local_doc
@@ -1316,7 +1913,14 @@ async fn trigger_two_plane_sync_with_pin_host(
     // Optimistic lock upload with 409 Conflict CRDT retry loop
     let mut final_rev = expected_rev;
     for attempt in 0..3 {
-        let sealed = seal_sync_vault(&active_dek, keyring_ver, expected_rev, &merged_doc, now)?;
+        let sealed = seal_sync_vault(
+            &active_dek,
+            keyring_ver,
+            sync_policy,
+            expected_rev,
+            &merged_doc,
+            now,
+        )?;
         match client
             .sync_put_vault(&access_token, expected_rev, &sealed)
             .await?
@@ -1330,7 +1934,7 @@ async fn trigger_two_plane_sync_with_pin_host(
                     return Err("云端同步并发冲突重试次数耗尽".into());
                 }
                 expected_rev = current.revision;
-                let remote_doc = open_sync_vault(&active_dek, &current)?;
+                let remote_doc = open_sync_vault(&active_dek, sync_policy, &current)?;
                 merged_doc = merge_vault_sync_documents(&merged_doc, &remote_doc);
             }
         }
@@ -1341,7 +1945,14 @@ async fn trigger_two_plane_sync_with_pin_host(
         .bookmarks
         .values()
         .filter(|item| item.deleted_at_ms.is_none())
-        .map(|item| item.bookmark.clone())
+        .map(|item| {
+            let mut bm = item.bookmark.clone();
+            if bm.updated_at_ms < item.updated_at_ms {
+                bm.updated_at_ms = item.updated_at_ms;
+            }
+            kuku_remote::vault::backfill_saved_host_bookmark_peer_code(&mut bm);
+            bm
+        })
         .collect();
     let active_relays: Vec<kuku_proto::SelfHostedRelayNode> = merged_doc
         .self_hosted_relays
@@ -1350,24 +1961,81 @@ async fn trigger_two_plane_sync_with_pin_host(
         .map(|item| item.relay.clone())
         .collect();
 
+    let mut next_bm_ts = BTreeMap::new();
+    let mut next_tombstones = BTreeMap::new();
+    for (id, item) in &merged_doc.bookmarks {
+        if let Some(del_ts) = item.deleted_at_ms {
+            next_tombstones.insert(format!("bm:{id}"), del_ts);
+        } else {
+            next_bm_ts.insert(id.clone(), item.updated_at_ms);
+        }
+    }
+    let mut next_relay_ts = BTreeMap::new();
+    for (id, item) in &merged_doc.self_hosted_relays {
+        if let Some(del_ts) = item.deleted_at_ms {
+            next_tombstones.insert(format!("relay:{id}"), del_ts);
+        } else {
+            next_relay_ts.insert(id.clone(), item.updated_at_ms);
+        }
+    }
+
     host.access(&mut |state| {
         if let Ok(mut bms) = state.bookmarks.write() {
             *bms = active_bookmarks.clone();
         }
-        if !is_portable_mode() || !is_read_only_portable() {
-            let _ = save_self_hosted_relays(&state.data_dir, &active_relays);
-            if let Some(ref standby) = merged_doc.standby_self_hosted {
-                let _ = save_standby_self_hosted(&state.data_dir, standby);
-            }
+        if let Ok(mut relays) = state.self_hosted_relays.write() {
+            *relays = active_relays.clone();
         }
+        if let Ok(mut standby) = state.standby_sh_config.write() {
+            *standby = merged_doc.standby_self_hosted.clone();
+        }
+        if let Some(ref proxy) = merged_doc.network_proxy {
+            if let Ok(mut p) = state.network_proxy.write() {
+                *p = proxy.clone();
+            }
+            kuku_remote::system_proxy::set_user_proxy_override(proxy.clone());
+            let os_snapshot = kuku_remote::system_proxy::detect_os_http_proxy_snapshot();
+            let detected_system_proxy = crate::ops::format_detected_proxy_display(&os_snapshot);
+            state.ui_port().emit_json(
+                "kuku-network-proxy-updated",
+                serde_json::json!({
+                    "mode": proxy.mode,
+                    "customUrl": proxy.custom_url,
+                    "controlPlaneOnly": proxy.control_plane_only,
+                    "bypassHosts": proxy.bypass_hosts,
+                    "detectedSystemProxy": detected_system_proxy,
+                }),
+            );
+        }
+
         if let Ok(mut ram) = state.piv.ram.write() {
             ram.set_sync_dek(active_dek);
             ram.sync_revision = final_rev;
             ram.keyring_version = keyring_ver;
             ram.sync_policy = sync_policy;
             ram.pending_dek_rotation = false;
+            ram.bookmark_timestamps = next_bm_ts.clone();
+            ram.relay_timestamps = next_relay_ts.clone();
+            ram.deleted_tombstones = next_tombstones.clone();
+            ram.standby_updated_at_ms = merged_doc.standby_updated_at_ms;
+            ram.network_proxy_updated_at_ms = merged_doc.network_proxy_updated_at_ms;
             ram.last_sync_at_ms = now;
             ram.last_sync_error = None;
+        }
+
+        if is_portable_mode() {
+            let _ = persist_portable_vault_if_writable(state);
+        } else {
+            let _ = save_saved_host_bookmarks(&state.data_dir, &active_bookmarks);
+            let _ = save_self_hosted_relays(&state.data_dir, &active_relays);
+            if let Some(ref standby) = merged_doc.standby_self_hosted {
+                let _ = save_standby_self_hosted(&state.data_dir, standby);
+            } else {
+                clear_standby_self_hosted(&state.data_dir);
+            }
+            if let Some(ref proxy) = merged_doc.network_proxy {
+                let _ = kuku_remote::vault::save_network_proxy_settings(&state.data_dir, proxy);
+            }
         }
     });
 
@@ -1427,5 +2095,146 @@ mod tests {
         assert!(!data_dir.join("cloud_session.json").exists());
 
         let _ = std::fs::remove_dir_all(&usb);
+    }
+
+    #[test]
+    fn lock_and_zeroize_clears_all_in_memory_stores_and_ram_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-piv-zeroize-full-{}-{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(RemoteAppState::with_data_dir_headless_mcp(dir.clone()));
+
+        {
+            let mut relays = state.self_hosted_relays.write().unwrap();
+            relays.push(kuku_proto::SelfHostedRelayNode {
+                id: "sh-1".into(),
+                name: "Office".into(),
+                ws_url: "wss://relay.example.com".into(),
+                access_token: Some("secret-relay-tok".into()),
+                server_pubkey_hex: None,
+                connection_mode: None,
+                link_mode: None,
+                updated_at_ms: 1000,
+            });
+        }
+        {
+            let mut standby = state.standby_sh_config.write().unwrap();
+            *standby = Some(kuku_remote::StandbySelfHostedConfig {
+                ws_url: "wss://standby.example.com".into(),
+                room_id: "room-1".into(),
+                access_token: Some("secret-standby".into()),
+            });
+        }
+        {
+            let mut proxy = state.network_proxy.write().unwrap();
+            *proxy = kuku_remote::system_proxy::NetworkProxySettings {
+                mode: kuku_remote::system_proxy::NetworkProxyMode::Custom,
+                custom_url: "http://user:pass@127.0.0.1:7890".into(),
+                control_plane_only: true,
+                bypass_hosts: "localhost".into(),
+            };
+        }
+        {
+            let mut prefs = state.ui_preferences.write().unwrap();
+            prefs.theme = Some("midnight".into());
+            prefs.language = Some("zh-CN".into());
+            prefs.preferred_self_hosted_relay_id = Some("sh-1".into());
+        }
+        {
+            let mut pending = state.pending_auth_sealed_pins.lock().unwrap();
+            pending.insert("h1".into(), ("enc:v1:abc".into(), 99999));
+        }
+        record_bookmark_timestamp(&state, "h1", 5000);
+        record_relay_timestamp(&state, "sh-1", 6000);
+        set_sync_pref_field_in_ram(&state, "theme", serde_json::json!("midnight"));
+        {
+            let mut ram = state.piv.ram.write().unwrap();
+            ram.set_vmk([0x11; 32]);
+            ram.set_sync_dek([0x22; 32]);
+            ram.cloud_base_url = Some("https://api.kukuvm.com".into());
+            ram.vault_id = "vlt_1".into();
+            ram.vault_keyslots.push(SyncKeyslotEntry {
+                slot_id: "ks_1".into(),
+                kind: kuku_proto::SyncKeyslotKind::PivEcdhP256,
+                piv_key_id: Some("pivk_1".into()),
+                piv_slot: Some("9D".into()),
+                ephemeral_pub_hex: None,
+                kdf_m_kib: None,
+                kdf_t: None,
+                kdf_p: None,
+                kdf_salt_hex: None,
+                wrapped_sync_dek: "enc:v1:00:00".into(),
+            });
+            ram.locked = false;
+        }
+
+        lock_and_zeroize(&state, "manual_lock");
+
+        assert!(state.piv.is_locked());
+        assert!(state.self_hosted_relays.read().unwrap().is_empty());
+        assert!(state.standby_sh_config.read().unwrap().is_none());
+        assert_eq!(
+            *state.network_proxy.read().unwrap(),
+            kuku_remote::system_proxy::NetworkProxySettings::default()
+        );
+        assert!(state.ui_preferences.read().unwrap().theme.is_none());
+        assert!(state.pending_auth_sealed_pins.lock().unwrap().is_empty());
+        let ram = state.piv.ram.read().unwrap();
+        assert!(ram.vmk.is_none());
+        assert!(ram.sync_dek.is_none());
+        assert!(ram.vault_id.is_empty());
+        assert!(ram.cloud_base_url.is_none());
+        assert!(ram.vault_keyslots.is_empty());
+        assert!(ram.bookmark_timestamps.is_empty());
+        assert!(ram.relay_timestamps.is_empty());
+        assert!(ram.prefs_v2.fields.is_empty());
+        assert!(ram.deleted_tombstones.is_empty());
+        drop(ram);
+
+        // Verify tombstone + timestamp + prefs_v2 hydration helpers
+        record_bookmark_timestamp(&state, "h2", 7777);
+        assert_eq!(
+            state.piv.ram.read().unwrap().bookmark_timestamps.get("h2").copied(),
+            Some(7777)
+        );
+        record_bookmark_tombstone(&state, "h2");
+        assert!(
+            state
+                .piv
+                .ram
+                .read()
+                .unwrap()
+                .deleted_tombstones
+                .contains_key("bm:h2")
+        );
+        assert!(
+            !state
+                .piv
+                .ram
+                .read()
+                .unwrap()
+                .bookmark_timestamps
+                .contains_key("h2")
+        );
+
+        let mut prefs_v2 = SyncPrefsV2Payload::default();
+        set_pref_v2_field(&mut prefs_v2, "theme", serde_json::json!("light"), 10);
+        set_pref_v2_field(&mut prefs_v2, "language", serde_json::json!("en-US"), 10);
+        set_pref_v2_field(
+            &mut prefs_v2,
+            "keep_connection_on_stage_exit",
+            serde_json::json!(false),
+            10,
+        );
+        let mut view = crate::UiPreferencesView::default();
+        crate::apply_prefs_v2_to_ui_prefs(&mut view, &prefs_v2);
+        assert_eq!(view.theme.as_deref(), Some("light"));
+        assert_eq!(view.language.as_deref(), Some("en-US"));
+        assert!(!view.keep_connection_on_stage_exit);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

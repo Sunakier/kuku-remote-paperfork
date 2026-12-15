@@ -1,7 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import { confirmHotUiHealthy } from "./api/remote";
+import { confirmAppBootHealthy, confirmHotUiHealthy } from "./api/remote";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider } from "./i18n";
 import { initThemeOnBoot } from "./theme/themeEngine";
@@ -41,14 +41,17 @@ async function mountApp() {
     </React.StrictMode>
   );
 
-  if (typeof window !== "undefined" && window.__KUKU_ACTIVE_HOT_UI_VERSION__) {
+  if (typeof window !== "undefined") {
     const hotVer = window.__KUKU_ACTIVE_HOT_UI_VERSION__;
     window.requestAnimationFrame(() => {
       window.setTimeout(() => {
         if (!window.__KUKU_HOT_UI_FATAL__ && rootEl && rootEl.childElementCount > 0) {
-          window.__KUKU_HOT_UI_CONFIRMED__ = true;
-          window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
-          void confirmHotUiHealthy(hotVer).catch(() => {});
+          if (hotVer) {
+            window.__KUKU_HOT_UI_CONFIRMED__ = true;
+            window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
+            void confirmHotUiHealthy(hotVer).catch(() => {});
+          }
+          void confirmAppBootHealthy().catch(() => {});
         }
       }, 150);
     });

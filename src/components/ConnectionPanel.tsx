@@ -1,6 +1,11 @@
 import { useState, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { copyTextSafe, remoteApi } from "../api/remote";
+import {
+  dedupeBookmarks,
+  extractBookmarkPeerCode,
+  formatBookmarkAddressLabel,
+} from "../types/remote";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -24,7 +29,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
   const {
     t, scanning, onScanLan, onSaveDeviceName, agentHostStatus, account, privateCloud,
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
-    onRemoveBookmark, onConnectAddr, bookmarks, deviceMetaMap, connecting,
+    onRemoveBookmark, onConnectAddr, onConnectAssistInput, bookmarks, deviceMetaMap, connecting,
     desktopPermissions, onRequestCapturePerm, onOpenA11yWizard,
   } = model;
   const [editingSelfName, setEditingSelfName] = useState(false);
@@ -37,7 +42,10 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
   const hostName = agentHostStatus?.host_name || account?.display_name || "—";
   const hostAvailable = Boolean(agentHostStatus?.supported);
   const listening = agentHostStatus?.listening;
-  const hasDevices = peers.length + bookmarks.length > 0;
+  const visibleBookmarks = dedupeBookmarks(bookmarks).filter(
+    (bm) => !peers.some((p) => p.beacon.host_id === bm.host_id)
+  );
+  const hasDevices = peers.length + visibleBookmarks.length > 0;
 
   function peerRow(deviceId: string, rawTitle: string, addr: string, protectedPeer: boolean,
     connect: (display: string) => void, remove?: (display: string) => void) {
@@ -104,9 +112,24 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
         {hasDevices && <div className="mt-3">
           {peers.map(({beacon,addr}) => peerRow(beacon.host_id, beacon.host_name, addr, beacon.requires_pin,
             name => onConnectAddr(name, addr, beacon.requires_pin)))}
-          {bookmarks.map(bm => peerRow(bm.host_id, bm.host_name, bm.addr, Boolean(bm.security_pin),
-            name => onConnectAddr(name, bm.addr, false, bm.security_pin),
-            onRemoveBookmark && (name => onRemoveBookmark(bm.host_id, bm.addr, name))))}
+          {visibleBookmarks.map(bm => {
+            const addrLabel = formatBookmarkAddressLabel(bm);
+            const peerCode = extractBookmarkPeerCode(bm);
+            return peerRow(
+              bm.host_id,
+              bm.host_name,
+              addrLabel,
+              Boolean(bm.security_pin),
+              (name) => {
+                if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
+                  onConnectAssistInput(peerCode, bm.security_pin ?? "");
+                } else {
+                  onConnectAddr(name, bm.addr, false, bm.security_pin);
+                }
+              },
+              onRemoveBookmark && (name => onRemoveBookmark(bm.host_id, bm.addr, name))
+            );
+          })}
         </div>}
       </TabsContent>
       <TabsContent value="receive">

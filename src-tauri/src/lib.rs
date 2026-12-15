@@ -45,6 +45,13 @@ fn init_android_agent_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             let handle =
                 api.register_android_plugin("com.kukuvm.remote.agent", "KukuAgentPlugin")?;
             app.manage(KukuAndroidAgentHandle(handle));
+            #[cfg(not(mobile))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
+                });
+            }
             Ok(())
         })
         .build()
@@ -62,6 +69,13 @@ fn init_android_controller_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                 "KukuControllerPlugin",
             )?;
             app.manage(KukuAndroidControllerHandle(handle));
+            #[cfg(not(mobile))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
+                });
+            }
             Ok(())
         })
         .build()
@@ -75,6 +89,40 @@ pub struct TauriUiPort {
 impl ui_port::UiPort for TauriUiPort {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
         let _ = self.app.emit(event, &payload);
+        #[cfg(not(mobile))]
+        if event == "piv-status-updated"
+            && payload.get("locked").and_then(|v| v.as_bool()) == Some(true)
+            && !desktop_tray::is_quitting()
+        {
+            let app = self.app.clone();
+            let _ = self.app.run_on_main_thread(move || {
+                if desktop_tray::is_quitting() {
+                    return;
+                }
+                crate::pointer_lock::restore_pointer_lock_unconditional();
+                if let Some(st) = app.try_state::<RemoteAppState>() {
+                    if let Ok(mut wins) = st.standalone_windows.lock() {
+                        wins.clear();
+                    }
+                    if let Ok(mut ws) = st.active_window_streams.lock() {
+                        ws.clear();
+                    }
+                    if let Ok(mut slots) = st.window_display_slots.lock() {
+                        slots.clear();
+                    }
+                }
+                let to_close: Vec<tauri::WebviewWindow> = app
+                    .webview_windows()
+                    .into_iter()
+                    .filter(|(lbl, _)| is_standalone_remote_window_label(lbl))
+                    .map(|(_, w)| w)
+                    .collect();
+                for win in to_close {
+                    safely_close_webview_window(win);
+                }
+                desktop_tray::show_main_window(&app, None);
+            });
+        }
     }
 
     fn request_exit(&self, code: i32) {
@@ -1651,6 +1699,7 @@ struct StartupCliArgs {
     autostart: bool,
     relaunch_elevated: bool,
     ota_relaunch: bool,
+    rolled_back: bool,
     handoff: bool,
     loginwindow_agent: bool,
     portable: bool,
@@ -1660,6 +1709,10 @@ struct StartupCliArgs {
 
 #[cfg(target_os = "windows")]
 static PORTABLE_EPHEMERAL_WV2_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static PORTABLE_EPHEMERAL_XDG_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static PORTABLE_EPHEMERAL_XDG_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn parse_startup_cli() -> StartupCliArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1683,6 +1736,9 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
             i += 1;
         } else if a == "--ota-relaunch" {
             parsed.ota_relaunch = true;
+            i += 1;
+        } else if a == "--rolled-back" {
+            parsed.rolled_back = true;
             i += 1;
         } else if a == "--handoff" {
             parsed.handoff = true;
@@ -1759,18 +1815,13 @@ pub fn run() {
         }
     }
 
-    #[cfg(not(mobile))]
-    if std::env::args().skip(1).any(|a| a == "--mcp") {
-        mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
-        return;
-    }
-
     let StartupCliArgs {
         pkgs: cli_pkgs,
         launch: cli_launch,
         autostart: cli_autostart,
         relaunch_elevated: cli_relaunch_elevated,
         ota_relaunch: cli_ota_relaunch,
+        rolled_back: _cli_rolled_back,
         handoff: cli_handoff,
         loginwindow_agent: cli_loginwindow_agent,
         portable: cli_portable,
@@ -1778,13 +1829,25 @@ pub fn run() {
         crash_dialog_file: cli_crash_dialog,
     } = parse_startup_cli();
     #[cfg(not(mobile))]
-    let _portable_resolved = kuku_remote::portable::init_portable_runtime(
-        cli_data_dir.as_deref(),
-        cli_portable,
-        false,
-    );
+    {
+        let _portable_resolved = kuku_remote::portable::init_portable_runtime(
+            cli_data_dir.as_deref(),
+            cli_portable,
+            false,
+        );
+        if let Some(err) = kuku_remote::portable::portable_fatal_abort_error() {
+            eprintln!("ERROR: {err}");
+            std::process::exit(2);
+        }
+    }
     #[cfg(mobile)]
     let _ = (&cli_portable, &cli_data_dir);
+
+    #[cfg(not(mobile))]
+    if std::env::args().skip(1).any(|a| a == "--mcp") {
+        mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
+        return;
+    }
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
@@ -1802,6 +1865,16 @@ pub fn run() {
     desktop_host::init_process_dpi_awareness();
     #[cfg(any(not(mobile), feature = "role-agent"))]
     let boot_data_dir = resolve_remote_data_dir();
+    #[cfg(not(mobile))]
+    if !is_crash_dialog
+        && !cli_loginwindow_agent
+        && matches!(
+            kuku_remote_backend::ota_rollback::run_stage0_ota_boot_gate(&boot_data_dir),
+            kuku_remote_backend::ota_rollback::Stage0BootAction::ExitAfterRollback
+        )
+    {
+        return;
+    }
     let has_pending_handoff_file = {
         #[cfg(feature = "role-agent")]
         {
@@ -1829,6 +1902,25 @@ pub fn run() {
     {
         #[cfg(target_os = "linux")]
         {
+            if kuku_remote::portable::is_portable_mode() {
+                let ts = kuku_remote::now_epoch_ms();
+                let pid = std::process::id();
+                let ephemeral_cache =
+                    std::env::temp_dir().join(format!("kuku-xdg-cache-{pid}-{ts}"));
+                let ephemeral_data =
+                    std::env::temp_dir().join(format!("kuku-xdg-data-{pid}-{ts}"));
+                let _ = fs::create_dir_all(&ephemeral_cache);
+                let _ = fs::create_dir_all(&ephemeral_data);
+                let _ = PORTABLE_EPHEMERAL_XDG_CACHE_DIR.set(ephemeral_cache.clone());
+                let _ = PORTABLE_EPHEMERAL_XDG_DATA_DIR.set(ephemeral_data.clone());
+                // SAFETY: Executed single-threaded before GTK / WebKitGTK / Tokio initialization.
+                // `XDG_CONFIG_HOME` is deliberately untouched; `resolve_remote_data_dir()` is
+                // already pinned by `init_portable_runtime(...)`.
+                unsafe {
+                    std::env::set_var("XDG_CACHE_HOME", &ephemeral_cache);
+                    std::env::set_var("XDG_DATA_HOME", &ephemeral_data);
+                }
+            }
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -1918,6 +2010,13 @@ pub fn run() {
                     &disp_ver,
                     &boot_data_dir,
                 );
+                let crash_dir = kuku_proto::init_in_process_crash_hooks(
+                    "kuku-remote",
+                    &disp_ver,
+                    &boot_data_dir,
+                );
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
                 let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
                 let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
                 let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
@@ -1942,21 +2041,17 @@ pub fn run() {
                         "programmatic_additional_browser_args={WINDOWS_WV2_DEFAULT_BROWSER_ARGS}"
                     ),
                 );
-                let crash_dir = kuku_proto::init_in_process_crash_hooks(
-                    "kuku-remote",
-                    &disp_ver,
-                    &boot_data_dir,
-                );
-                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-                kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
                 #[cfg(target_os = "windows")]
                 {
                     let svc_boot_dir = boot_data_dir.clone();
-                    std::thread::spawn(move || {
-                        win_service::ensure_windows_uac_service_installed_and_running(Some(
-                            &svc_boot_dir,
-                        ));
-                    });
+                    let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
+                        "win-uac-svc-ensure",
+                        move || {
+                            win_service::ensure_windows_uac_service_installed_and_running(Some(
+                                &svc_boot_dir,
+                            ));
+                        },
+                    );
                 }
             }
         }
@@ -2066,7 +2161,13 @@ pub fn run() {
                             } else {
                                 desktop_tray::mark_quitting();
                                 if let Some(st) = app_handle.try_state::<RemoteAppState>() {
-                                    kuku_proto::mark_clean_process_exit(&st.data_dir);
+                                    if !kuku_remote::portable::is_read_only_portable() {
+                                        kuku_proto::mark_clean_process_exit(&st.data_dir);
+                                    }
+                                    kuku_remote_backend::piv_auth::lock_and_zeroize(
+                                        &st,
+                                        "process_exit",
+                                    );
                                 }
                                 app_handle.exit(0);
                             }
@@ -2328,14 +2429,18 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
                     #[cfg(target_os = "windows")]
-                    if crate::autostart::is_autostart_enabled() {
+                    if !kuku_remote::portable::is_portable_mode()
+                        && crate::autostart::is_autostart_enabled()
+                    {
                         let _ = crate::autostart::set_autostart_enabled(true);
                     }
                 });
             } else {
                 #[cfg(target_os = "windows")]
                 tauri::async_runtime::spawn(async move {
-                    if crate::autostart::is_autostart_enabled() {
+                    if !kuku_remote::portable::is_portable_mode()
+                        && crate::autostart::is_autostart_enabled()
+                    {
                         let _ = crate::autostart::set_autostart_enabled(true);
                     }
                 });
@@ -2371,6 +2476,8 @@ pub fn run() {
             let mut hide_main_on_boot = false;
             #[cfg(not(mobile))]
             let fallback_main_data_dir = state.data_dir.clone();
+            #[cfg(not(mobile))]
+            let health_data_dir = state.data_dir.clone();
             if let Some(req) = cli_launch {
                 if req.standalone {
                     #[cfg(not(mobile))]
@@ -2417,6 +2524,7 @@ pub fn run() {
             }
             #[cfg(not(mobile))]
             if !cli_loginwindow_agent
+                && !kuku_remote::portable::is_portable_mode()
                 && let Some(st) = app.try_state::<RemoteAppState>() {
                     let eng = mcp::create_gui_mcp_engine(app.handle().clone());
                     let mcp_port = mcp::spawn_mcp_http_server(
@@ -2434,7 +2542,11 @@ pub fn run() {
                 desktop_tray::setup_desktop_tray(app.handle());
                 desktop_tray::refresh_desktop_tray_and_guard(app.handle());
                 if let Some(st) = app.try_state::<RemoteAppState>() {
-                    let boot_prefs = load_ui_preferences(&st.data_dir);
+                    let boot_prefs = st
+                        .ui_preferences
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| load_ui_preferences(&st.data_dir));
                     boss_key::init(app.handle(), &boot_prefs);
                 }
             }
@@ -2599,6 +2711,13 @@ pub fn run() {
                     }
                 }
             });
+            #[cfg(not(mobile))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2707,6 +2826,10 @@ pub fn run() {
             commands::set_agent_terminal_and_mcp_options,
             commands::host_power_control,
             commands::wake_remote_device,
+            commands::inspect_local_wol_readiness,
+            commands::apply_local_wol_os_setup,
+            commands::verify_local_wol_availability,
+            commands::set_agent_wol_config,
             commands::trigger_custom_power_webhook,
             commands::list_port_mapping_rules,
             commands::upsert_port_mapping_rule,
@@ -2859,6 +2982,12 @@ pub fn run() {
             commands::get_hot_ui_boot_descriptor,
             commands::confirm_hot_ui_healthy,
             commands::report_hot_ui_boot_failure,
+            commands::confirm_app_boot_healthy,
+            commands::get_ota_rollback_status,
+            commands::rollback_last_hot_update,
+            commands::flush_pending_rollback_feedback,
+            commands::submit_auto_rollback_feedback,
+            commands::dismiss_auto_rollback_notice,
             commands::open_external_url,
             commands::fetch_official_announcements,
             commands::get_piv_runtime_status,
@@ -2930,10 +3059,14 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            desktop_tray::mark_quitting();
             desktop_host::shutdown_for_process_exit();
             crate::pointer_lock::restore_pointer_lock_unconditional();
             if let Some(st) = app_handle.try_state::<RemoteAppState>() {
-                kuku_proto::mark_clean_process_exit(&st.data_dir);
+                if !kuku_remote::portable::is_read_only_portable() {
+                    kuku_proto::mark_clean_process_exit(&st.data_dir);
+                }
+                kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
             }
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
@@ -2941,6 +3074,15 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             if let Some(ephemeral_dir) = PORTABLE_EPHEMERAL_WV2_DIR.get() {
                 let _ = fs::remove_dir_all(ephemeral_dir);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ephemeral_dir) = PORTABLE_EPHEMERAL_XDG_CACHE_DIR.get() {
+                    let _ = fs::remove_dir_all(ephemeral_dir);
+                }
+                if let Some(ephemeral_dir) = PORTABLE_EPHEMERAL_XDG_DATA_DIR.get() {
+                    let _ = fs::remove_dir_all(ephemeral_dir);
+                }
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -3098,6 +3240,18 @@ mod tests {
         assert!(elev.relaunch_elevated);
         assert!(!elev.ota_relaunch);
         assert!(!elev.handoff);
+
+        let portable_mcp = parse_startup_cli_from(&[
+            "--portable".to_owned(),
+            "--data-dir".to_owned(),
+            "/tmp/usb-kuku".to_owned(),
+            "--mcp".to_owned(),
+        ]);
+        assert!(portable_mcp.portable);
+        assert_eq!(
+            portable_mcp.data_dir.as_deref(),
+            Some(Path::new("/tmp/usb-kuku"))
+        );
     }
 
     #[test]

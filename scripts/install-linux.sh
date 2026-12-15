@@ -20,7 +20,7 @@ GH_REPO="${KUKU_REMOTE_REPO:-kukuvm/kuku-remote}"
 CONTROL_URL="${KUKU_CONTROL_URL:-https://control-remote.kukuvm.com}"
 CONTROL_URL="${CONTROL_URL%/}"
 
-MODE="auto"          # auto | desktop | deb | appimage | agent | cli | uninstall
+MODE="auto"          # auto | desktop | deb | appimage | lite | lite-deb | lite-tarball | agent | cli | uninstall
 USER_MODE=0          # 1 = rootless ~/.local/bin install
 ENABLE_SYSTEMD=0     # 1 = force install & start kuku-remote-agent systemd service
 NO_SYSTEMD=0         # 1 = skip systemd service setup even in headless agent mode
@@ -45,7 +45,8 @@ Modes:
                    .AppImage on Fedora/Arch/RHEL) + CLI when a desktop environment
                    is detected (and glibc >= 2.35 + webkit2gtk-4.1 on aarch64);
                    otherwise installs Headless Server Agent (static binary + systemd) + CLI.
-  --desktop        Install Linux Desktop GUI client (auto-picks .deb or .AppImage) + CLI
+  --desktop        Install Linux Desktop GUI client (auto-picks .deb, .AppImage, or Lite) + CLI
+  --lite           Install KuKu Remote Lite (zero WebKitGTK, glibc 2.28+, UOS 20 / Kylin V10 ready) + CLI
   --deb            Install Debian / Ubuntu / Kylin / Deepin (.deb) package + CLI (x86_64 / aarch64)
   --appimage       Install Universal (.AppImage) desktop bundle to /opt/kuku-remote + CLI (x86_64 / aarch64)
   --agent, --server
@@ -70,6 +71,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --desktop) MODE="desktop"; shift ;;
+    --lite) MODE="lite"; shift ;;
     --deb) MODE="deb"; shift ;;
     --appimage) MODE="appimage"; shift ;;
     --agent|--server) MODE="agent"; shift ;;
@@ -191,7 +193,8 @@ is_debian_like() {
   command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1
 }
 
-has_glibc_ge_235() {
+has_glibc_at_least() {
+  local req_major="$1" req_minor="$2"
   local raw=""
   if command -v getconf >/dev/null 2>&1; then
     raw="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
@@ -207,7 +210,15 @@ has_glibc_ge_235() {
   [[ -n "$ver" ]] || return 1
   major="${ver%%.*}"
   minor="${ver#*.}"
-  (( 10#$major > 2 || (10#$major == 2 && 10#$minor >= 35) ))
+  (( 10#$major > 10#$req_major || (10#$major == 10#$req_major && 10#$minor >= 10#$req_minor) ))
+}
+
+has_glibc_ge_235() {
+  has_glibc_at_least 2 35
+}
+
+has_glibc_ge_228() {
+  has_glibc_at_least 2 28
 }
 
 has_webkit2gtk_41() {
@@ -294,12 +305,15 @@ run_uninstall() {
     elif dpkg -s kuku-remote >/dev/null 2>&1; then
       $SUDO apt-get remove -y kuku-remote || $SUDO dpkg -r kuku-remote || true
     fi
+    if dpkg -s kuku-remote-lite >/dev/null 2>&1; then
+      $SUDO apt-get remove -y kuku-remote-lite || $SUDO dpkg -r kuku-remote-lite || true
+    fi
   fi
   if [[ "$USER_MODE" -eq 1 ]]; then
-    rm -f "${BIN_DIR}/kuku-remote-agent" "${BIN_DIR}/kuku" "${BIN_DIR}/kuku-remote" "${DESKTOP_DIR}/kuku-remote.desktop"
+    rm -f "${BIN_DIR}/kuku-remote-agent" "${BIN_DIR}/kuku" "${BIN_DIR}/kuku-remote" "${BIN_DIR}/kuku-remote-lite" "${DESKTOP_DIR}/kuku-remote.desktop" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
     rm -rf "${OPT_DIR}"
   else
-    $SUDO rm -f "${BIN_DIR}/kuku-remote-agent" "${BIN_DIR}/kuku" "${BIN_DIR}/kuku-remote" "${DESKTOP_DIR}/kuku-remote.desktop"
+    $SUDO rm -f "${BIN_DIR}/kuku-remote-agent" "${BIN_DIR}/kuku" "${BIN_DIR}/kuku-remote" "${BIN_DIR}/kuku-remote-lite" "${DESKTOP_DIR}/kuku-remote.desktop" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
     $SUDO rm -rf "${OPT_DIR}"
   fi
   log_ok "KuKu Remote has been uninstalled."
@@ -310,27 +324,54 @@ if [[ "$MODE" == "uninstall" ]]; then
   run_uninstall
 fi
 
-# Resolve effective mode when MODE == "auto", "desktop", "deb", or "appimage"
-if [[ "$MODE" == "auto" ]]; then
+resolve_lite_mode() {
+  if ! has_glibc_ge_228; then
+    return 1
+  fi
+  if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
+    MODE="lite-deb"
+  else
+    MODE="lite-tarball"
+  fi
+  return 0
+}
+
+# Resolve effective mode when MODE == "auto", "desktop", "lite", "deb", or "appimage"
+if [[ "$MODE" == "lite" ]]; then
+  if ! resolve_lite_mode; then
+    log_warn "KuKu Remote Lite requires glibc >= 2.28; falling back to static musl kuku-remote-agent."
+    MODE="agent"
+  fi
+elif [[ "$MODE" == "auto" ]]; then
   if has_desktop_environment; then
     if [[ "$ARCH" == "x86_64" ]]; then
-      if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
-        MODE="deb"
+      if has_glibc_ge_235 && { [[ "$USER_MODE" -eq 0 ]] && is_debian_like || has_webkit2gtk_41; }; then
+        if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
+          MODE="deb"
+        else
+          MODE="appimage"
+        fi
+      elif resolve_lite_mode; then
+        log_info "Host lacks glibc >= 2.35 or WebKitGTK; selecting KuKu Remote Lite (glibc 2.28+, zero WebKitGTK)."
       else
-        MODE="appimage"
+        MODE="agent"
       fi
     elif [[ "$ARCH" == "aarch64" ]] && arm64_gui_supported "auto"; then
       if [[ "$USER_MODE" -eq 0 ]] && is_debian_like && { has_webkit2gtk_41 || can_install_webkit2gtk_41_via_apt; }; then
         MODE="deb"
       elif has_webkit2gtk_41; then
         MODE="appimage"
+      elif resolve_lite_mode; then
+        log_info "ARM64 Desktop lacks libwebkit2gtk-4.1; selecting KuKu Remote Lite (glibc 2.28+, zero WebKitGTK)."
       else
-        log_warn "ARM64 Desktop GUI requires libwebkit2gtk-4.1 on this host; falling back to static musl kuku-remote-agent-linux-aarch64."
+        log_warn "ARM64 Desktop GUI requires glibc >= 2.28; falling back to static musl kuku-remote-agent-linux-aarch64."
         MODE="agent"
       fi
+    elif resolve_lite_mode; then
+      log_info "Legacy ARM64 Desktop detected (glibc < 2.35 / UOS 20 / Kylin V10); selecting KuKu Remote Lite (zero WebKitGTK)."
     else
       if [[ "$ARCH" == "aarch64" ]]; then
-        log_warn "ARM64 Desktop GUI requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+        log_warn "ARM64 Desktop GUI requires glibc >= 2.28; falling back to static musl kuku-remote-agent-linux-aarch64."
       fi
       MODE="agent"
     fi
@@ -339,18 +380,26 @@ if [[ "$MODE" == "auto" ]]; then
   fi
 elif [[ "$MODE" == "desktop" ]]; then
   if [[ "$ARCH" == "x86_64" ]]; then
-    if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
-      MODE="deb"
+    if has_glibc_ge_235; then
+      if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
+        MODE="deb"
+      else
+        MODE="appimage"
+      fi
+    elif resolve_lite_mode; then
+      log_info "Host glibc < 2.35; selecting KuKu Remote Lite (glibc 2.28+)."
     else
-      MODE="appimage"
+      MODE="agent"
     fi
   elif [[ "$ARCH" == "aarch64" ]]; then
     if [[ "$USER_MODE" -eq 0 ]] && is_debian_like && arm64_gui_supported "deb"; then
       MODE="deb"
     elif arm64_gui_supported "appimage"; then
       MODE="appimage"
+    elif resolve_lite_mode; then
+      log_info "Linux ARM64 Desktop lacks glibc >= 2.35 / libwebkit2gtk-4.1; selecting KuKu Remote Lite (UOS 20 / Kylin V10)."
     else
-      log_warn "Linux ARM64 Desktop GUI requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+      log_warn "Linux ARM64 Desktop GUI requires glibc >= 2.28; falling back to static musl kuku-remote-agent-linux-aarch64."
       MODE="agent"
     fi
   fi
@@ -362,11 +411,19 @@ if [[ "$MODE" == "deb" && "$USER_MODE" -eq 1 ]]; then
 fi
 
 if [[ "$MODE" == "deb" && "$ARCH" == "aarch64" ]] && ! arm64_gui_supported "deb"; then
-  log_warn "Linux ARM64 Desktop GUI (.deb) requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
-  MODE="agent"
+  if resolve_lite_mode; then
+    log_info "Linux ARM64 Standard .deb requires glibc >= 2.35; switching to KuKu Remote Lite (.deb, glibc 2.28+)."
+  else
+    log_warn "Linux ARM64 Desktop GUI (.deb) requires glibc >= 2.28; falling back to static musl kuku-remote-agent-linux-aarch64."
+    MODE="agent"
+  fi
 elif [[ "$MODE" == "appimage" && "$ARCH" == "aarch64" ]] && ! arm64_gui_supported "appimage"; then
-  log_warn "Linux ARM64 Desktop GUI (.AppImage) requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
-  MODE="agent"
+  if resolve_lite_mode; then
+    log_info "Linux ARM64 Standard AppImage requires glibc >= 2.35; switching to KuKu Remote Lite."
+  else
+    log_warn "Linux ARM64 Desktop GUI (.AppImage) requires glibc >= 2.28; falling back to static musl kuku-remote-agent-linux-aarch64."
+    MODE="agent"
+  fi
 fi
 
 CACHE_TS="$(date +%s)"
@@ -557,6 +614,71 @@ EOF
     fi
     log_ok "Installed KuKu Remote AppImage to ${OPT_DIR}/KuKu-Remote.AppImage (${BIN_DIR}/kuku-remote)."
   fi
+elif [[ "$MODE" == "lite-deb" ]]; then
+  LITE_DEB_FILE="KuKu-Remote-Lite-linux-${DEB_ARCH}.deb"
+  LITE_DEB_TMP="${TMP_WORK}/${LITE_DEB_FILE}"
+  log_info "Downloading KuKu Remote Lite package (${LITE_DEB_FILE})..."
+  if ! download_verified_artifact "$LITE_DEB_FILE" "$LITE_DEB_TMP" 0; then
+    log_warn "Lite .deb (${LITE_DEB_FILE}) is not published for ${RESOLVED_VER:-latest}; falling back to static musl kuku-remote-agent."
+    MODE="agent"
+  else
+    log_info "Installing ${LITE_DEB_FILE} via apt/dpkg..."
+    LITE_DEB_OK=0
+    if $SUDO apt-get install -y "$LITE_DEB_TMP"; then
+      LITE_DEB_OK=1
+    else
+      $SUDO apt-get update -qq || true
+      if $SUDO dpkg -i "$LITE_DEB_TMP" && $SUDO apt-get install -f -y; then
+        LITE_DEB_OK=1
+      elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-lite >/dev/null 2>&1; then
+        LITE_DEB_OK=1
+      fi
+    fi
+    if [[ "$LITE_DEB_OK" -eq 1 ]] && command -v kuku-remote-lite >/dev/null 2>&1; then
+      log_ok "Installed KuKu Remote Lite (.deb)."
+    else
+      log_warn "KuKu Remote Lite (.deb) failed dependency check; rolling back partial entry and falling back to kuku-remote-agent."
+      $SUDO dpkg --purge kuku-remote-lite >/dev/null 2>&1 || true
+      $SUDO apt-get install -f -y >/dev/null 2>&1 || true
+      MODE="agent"
+    fi
+  fi
+elif [[ "$MODE" == "lite-tarball" ]]; then
+  LITE_ARCH_SLUG="x64"
+  [[ "$ARCH" == "aarch64" ]] && LITE_ARCH_SLUG="arm64"
+  LITE_TGZ_FILE="KuKu-Remote-Lite-linux-${LITE_ARCH_SLUG}.tar.gz"
+  LITE_TGZ_TMP="${TMP_WORK}/${LITE_TGZ_FILE}"
+  log_info "Downloading KuKu Remote Lite portable archive (${LITE_TGZ_FILE})..."
+  if ! download_verified_artifact "$LITE_TGZ_FILE" "$LITE_TGZ_TMP" 0; then
+    log_warn "Lite archive (${LITE_TGZ_FILE}) is not published for ${RESOLVED_VER:-latest}; falling back to static musl kuku-remote-agent."
+    MODE="agent"
+  else
+    LITE_STAGE="${TMP_WORK}/lite-unpack"
+    mkdir -p "$LITE_STAGE"
+    tar -xzf "$LITE_TGZ_TMP" -C "$LITE_STAGE"
+    install_binary_file "${LITE_STAGE}/kuku-remote-lite" "${BIN_DIR}/kuku-remote-lite"
+    DESKTOP_LITE_TMP="${TMP_WORK}/kuku-remote-lite.desktop"
+    cat > "$DESKTOP_LITE_TMP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=KuKu Remote Lite
+Name[zh_CN]=KuKu 远程 Lite
+Comment=CPU-rendered lightweight KuKu Remote desktop client (zero WebKitGTK, glibc 2.28+)
+Exec=${BIN_DIR}/kuku-remote-lite
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+StartupWMClass=kuku-remote-lite
+StartupNotify=true
+EOF
+    if [[ "$USER_MODE" -eq 1 ]]; then
+      mkdir -p "$DESKTOP_DIR"
+      install -m 0644 "$DESKTOP_LITE_TMP" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
+    else
+      $SUDO mkdir -p "$DESKTOP_DIR"
+      $SUDO install -m 0644 "$DESKTOP_LITE_TMP" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
+    fi
+    log_ok "Installed KuKu Remote Lite to ${BIN_DIR}/kuku-remote-lite."
+  fi
 fi
 
 # 2. Headless Zero-SSH Agent (`kuku-remote-agent`) Installation
@@ -707,4 +829,8 @@ if [[ "$MODE" == "deb" ]]; then
   printf '  • Launch Desktop GUI:  kuku-remote-app &\n'
 elif [[ "$MODE" == "appimage" ]]; then
   printf '  • Launch Desktop GUI:  %s/kuku-remote &\n' "$BIN_DIR"
+elif [[ "$MODE" == "lite-deb" ]]; then
+  printf '  • Launch Lite GUI:     kuku-remote-lite &\n'
+elif [[ "$MODE" == "lite-tarball" ]]; then
+  printf '  • Launch Lite GUI:     %s/kuku-remote-lite &\n' "$BIN_DIR"
 fi

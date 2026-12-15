@@ -9,6 +9,7 @@ description = "Cross-platform KRP v1 transport, LAN discovery, RemotePhoneVmCont
 [features]
 default = ["piv"]
 piv = []
+piv-mock = ["piv"]
 
 [dependencies]
 argon2.workspace = true

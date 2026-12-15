@@ -123,11 +123,11 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
 
     const relayBadge = resolveStageTransportBadge(mockT, officialRelayHost, false);
     assert.equal(relayBadge.tone, "relay");
-    assert.equal(relayBadge.label, "stage.badgeRelay");
+    assert.equal(relayBadge.label, "stage.badgeRelay · stage.encFullShort");
 
     const selfRelayBadge = resolveStageTransportBadge(mockT, selfRelayHost, true);
     assert.equal(selfRelayBadge.tone, "relay");
-    assert.equal(selfRelayBadge.label, "stage.badgeSelfRelayUdp");
+    assert.equal(selfRelayBadge.label, "stage.badgeSelfRelayUdp · stage.encFullShort");
 
     assert.equal(
       formatStageConnectionMode(mockT, wanP2pUdpHost, true),
@@ -280,6 +280,22 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
     );
     assert.equal(
       relayForcedFull.label,
+      "stage.badgeRelay · stage.encFullShort"
+    );
+
+    // Relay tier defaults to Full E2EE suffix even when effective_encryption_mode is omitted.
+    const relayOmittedMode = resolveStageTransportBadge(
+      mockT,
+      {
+        host_name: "Relay-PC-Omitted",
+        addr: "relay://dev-10",
+        transport_kind: "official_relay",
+        is_lan: false,
+      },
+      false
+    );
+    assert.equal(
+      relayOmittedMode.label,
       "stage.badgeRelay · stage.encFullShort"
     );
   });
